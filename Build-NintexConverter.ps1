@@ -1094,7 +1094,8 @@ public sealed class Target
 /// Conversion rules, the same as the conversion engine's Conversion rules page (NxRules), so one saved rules file works for both.
 /// ActionChoices: email (outlook | shared | sendas) + emailMailbox / emailFrom; log (compose | list) + logList;
 /// status (compose | column) + statusColumn; errors (none | notify) + errorsTo.
-/// ControlChoices: Choice (auto | radio | dropdown | combobox), YesNo (toggle | checkbox), MultiLine (text | rich).
+/// ControlChoices: Choice (auto | radio | dropdown | combobox), YesNo (toggle | checkbox), MultiLine (text | rich),
+/// Size (nintex | standard), ThemeColor and HeaderColor (#rrggbb; empty: the form's theme, else the tool's).
 /// </summary>
 public sealed class Rules
 {
@@ -1556,7 +1557,7 @@ public sealed class Converter
     public static Rules Defaults() => new()
     {
         ActionChoices = new(StringComparer.OrdinalIgnoreCase) { ["email"] = "outlook", ["log"] = "compose", ["status"] = "compose", ["errors"] = "none" },
-        ControlChoices = new(StringComparer.OrdinalIgnoreCase) { ["Choice"] = "auto", ["YesNo"] = "toggle", ["MultiLine"] = "text" },
+        ControlChoices = new(StringComparer.OrdinalIgnoreCase) { ["Choice"] = "auto", ["YesNo"] = "toggle", ["MultiLine"] = "text", ["Size"] = "nintex" },
     };
 }
 
@@ -4874,6 +4875,12 @@ function pRules(m) {
       <dt>List View</dt><dd>Gallery over its list</dd><dt>Signature</dt><dd>Pen input</dd></dl>
     <p class="small muted" style="margin-bottom:0">The rows without a choice are always converted this way.</p>
   </div>
+  <div class="card"><h3 style="margin-top:0">Forms → Power Apps: look</h3>
+    <div class="map"><span>Size</span>${sel("rSize", C.Size || "nintex", [["nintex", "As the Nintex form (Nintex's fonts and heights)"], ["standard", "Power Apps' standard sizes"]])}</div>
+    <div class="map"><span>Theme colour <span class="muted small">(buttons, page numbers, title bar)</span></span><span><input type="color" id="rThemeColor" value="${esc(C.ThemeColor || "#742774")}"> <label class="chk" style="display:inline-flex"><input type="checkbox" id="rThemeOn" ${C.ThemeColor ? "checked" : ""}><span>Use this colour</span></label></span></div>
+    <div class="map"><span>Group header colour</span><span><input type="color" id="rHeaderColor" value="${esc(C.HeaderColor || "#edebe9")}"> <label class="chk" style="display:inline-flex"><input type="checkbox" id="rHeaderOn" ${C.HeaderColor ? "checked" : ""}><span>Use this colour</span></label></span></div>
+    <p class="small muted" style="margin-bottom:0">Unticked: the colours of the form's own theme when its export has them, else the tool's.</p>
+  </div>
   <div class="card"><h3 style="margin-top:0">Workflows → Power Automate: action mapping</h3>
     <div class="map"><span>Send an email, notification</span>${sel("rEmail", A.email || "outlook", [["outlook", "Send an email (V2), from the flow's account"], ["shared", "Send an email from a shared mailbox (V2)"], ["sendas", "Send an email (V2), sent as someone"]])}</div>
     <div class="map"><span class="muted small">Shared mailbox or sender</span><input type="text" id="rMailbox" placeholder="workflows@contoso.com" value="${esc(A.emailMailbox || A.emailFrom || "")}"></div>
@@ -4905,7 +4912,8 @@ function readRules() {
   S.rules = { ...S.rules, premium: $("rPremium").checked,
     maxFlowActions: Math.min(500, Math.max(60, parseInt(v("rMax")) || 500)), tolerance: Math.min(50, Math.max(0, parseInt(v("rTol")) || 0)), childSize: v("rChild"),
     actionChoices: { email: v("rEmail"), emailMailbox: mail, emailFrom: mail, log: v("rLog"), logList: v("rLogList"), status: v("rStatus"), statusColumn: v("rStatusCol"), errors: v("rErrors"), errorsTo: v("rErrorsTo") },
-    controlChoices: { Choice: v("rChoice"), YesNo: v("rYesNo"), MultiLine: v("rMulti") } };
+    controlChoices: { Choice: v("rChoice"), YesNo: v("rYesNo"), MultiLine: v("rMulti"), Size: v("rSize"),
+      ThemeColor: $("rThemeOn").checked ? v("rThemeColor") : "", HeaderColor: $("rHeaderOn").checked ? v("rHeaderColor") : "" } };
 }
 
 // ---------------------------------------------------------------- 5 Convert and compare
@@ -36948,6 +36956,9 @@ public static class NacFormReader
                     break;
             }
             byId[ctl.Id] = ctl;
+            // The IDs a rule may name it by besides its own (its variable's): a rule naming one changed nothing (fix175).
+            foreach (var a in new[] { Str(c["variableId"]), Str(p["variableId"]), Str(p["variable"]), Str(p["formVariableId"]), Str(p["outputVariable"]), Str(p["dataVariableId"]), Str(c["name"]) })
+                if (a is { Length: > 0 } && a != ctl.Id && !ctl.Aliases.Contains(a)) { ctl.Aliases.Add(a); byId.TryAdd(a, ctl); }
             list.Add(ctl);
         }
         return list;
@@ -37012,7 +37023,14 @@ public static class NacFormReader
                 {
                     foreach (var t in Arr(thens).OfType<JsonObject>())
                     {
-                        if (Str(t["identifier"]) is not { } id || !byId.TryGetValue(id, out var ctl)) continue;
+                        if (Str(t["identifier"]) is not { } id) continue;
+                        if (!byId.TryGetValue(id, out var ctl))
+                        {
+                            // (Said: a rule whose control wasn't found changed nothing, without a word, fix175.)
+                            var note = $"The rule “{name}” changes a control the tool couldn't find ({id}): that part isn't in the app.";
+                            if (!form.Notes.Contains(note)) form.Notes.Add(note);
+                            continue;
+                        }
                         var value = Bool(t["value"]);
                         var c = negate ? $"!({cond})" : cond;
                         var when = Unnot(value ? c : $"!({c})");
@@ -38659,6 +38677,8 @@ public sealed class NxControl
     public bool Collapsed { get; set; }
     /// <summary>A yes/no shown as a switch in Nintex (else Nintex's checkbox with its label beside it, fix174).</summary>
     public bool Switch { get; set; }
+    /// <summary>Other IDs the export names it by (its variable's ID, a rule's identifier), fix175.</summary>
+    public List<string> Aliases { get; set; } = new();
     public int? MaxLength { get; set; }
     /// <summary>A repeating section's minimum rows (its bin hides at that many; fix172).</summary>
     public int MinRows { get; set; }
@@ -40963,6 +40983,9 @@ public sealed partial class PowerAppsYaml
     {
         output.Name = form.Name;
         if (form.NotReadable is { } why) { output.Status = "none"; output.Notes.Add(why); return output; }
+        // Colours chosen in the conversion rules come before the export's (fix175).
+        if (NacFormReader.Color(Pick("ThemeColor", "")) is { } themeColor) form.ThemePrimary = themeColor;
+        if (NacFormReader.Color(Pick("HeaderColor", "")) is { } headerColor) form.ThemeHeader = headerColor;
         // The steps across the top of a form of several pages keep their own names (StepBar).
         for (var k = 1; k <= form.Pages.Count; k++) { taken.Add($"step{k}"); taken.Add($"stepNo{k}"); taken.Add($"stepTitle{k}"); }
         foreach (var c in form.Controls()) names[c] = Unique(c);
@@ -41057,7 +41080,8 @@ public sealed partial class PowerAppsYaml
             output.Notes.Add("Lookups search their list as people type (Filter with StartsWith, which SharePoint answers itself), so lists over 500 items work; type at least the first letters to find an item.");
         if (form.Dataverse is { } dvt)
             output.Notes.Insert(0, $"Dataverse tables: when the app first opens in Studio, add {string.Join(", ", dvt.Uses)} (Data › Add data › Dataverse; the tables script makes them). Its formulas use them by name and work once they're added.");
-        foreach (var c in controls) foreach (var n in c.Notes) if (!output.Notes.Contains($"{c.Title}: {n}")) output.Notes.Add($"{c.Title}: {n}");
+        // (Groups' notes too: a group's rule that couldn't be translated was never said, fix175.)
+        foreach (var c in form.Controls().Where(c => c.Kind != NxControlKind.Space)) foreach (var n in c.Notes) if (!output.Notes.Contains($"{c.Title}: {n}")) output.Notes.Add($"{c.Title}: {n}");
         output.Notes.AddRange(form.Notes.Where(n => !output.Notes.Contains(n)));
         if (unbound > 0)
             output.Notes.Add($"{unbound} control{(unbound == 1 ? " isn't" : "s aren't")} bound to a column of the list (in Nintex too): {(unbound == 1 ? "it's" : "they're")} in the form as cards bound to nothing, shown, checked and used by its rules and formulas as in Nintex, but not saved with the item themselves; a column a formula fills from them is.");
@@ -41108,6 +41132,7 @@ public sealed partial class PowerAppsYaml
         }
         // As the form of its own: side-by-side fields of a repeating section's row may shrink to fit (else Studio's own
         // minimum widths push a row's last fields, and its Remove button, past the right edge).
+        if (Compact) foreach (var card in cards) CompactCard(card);
         foreach (var card in cards) Settle(card);
         // SharePoint lists require Title. A form with no field saving to it ("Field 'Title' is required" on Submit) gets a
         // card that isn't shown: it keeps an item's own Title, and gives a new one the form's name and when it was saved.
@@ -41719,7 +41744,9 @@ public sealed partial class PowerAppsYaml
                 var ih = input.Props.FirstOrDefault(p => p.Item1 == "Height") is { Item2: { } hs } && int.TryParse(hs, out var hv) ? hv : 40;
                 input.Props.RemoveAll(p => p.Item1 is "Height" or "X" or "Y" or "Width");
                 var check = input.Control == CheckBox;
-                var block = (check ? 0 : 30) + ih + (f.Help is { Length: > 0 } ? HelpHeight : 0) + 14;
+                if (Compact && ih == 40) ih = 32;
+                var titleH = Compact ? 24 : 30;
+                var block = (check ? 0 : titleH) + ih + (f.Help is { Length: > 0 } ? (Compact ? 22 : HelpHeight) : 0) + (Compact ? 10 : 14);
                 tallest = Math.Max(tallest, block);
                 var v = Visible(f);
                 if (v is null) always = true; else shown.Add(v);
@@ -41730,15 +41757,17 @@ public sealed partial class PowerAppsYaml
                 var req = Required(f);
                 if (!check)
                     kids.Add(new Y($"key_{fn}", Label, Props: new List<(string, string)> { ("Text", Str(f.Title) + (req is "true" ? " & \" *\"" : req is not null ? $" & If({req}, \" *\", \"\")" : "")),
-                        ("X", x), ("Y", y), ("Width", w), ("Height", "26"), ("FontWeight", "FontWeight.Semibold") }.Concat(v is null ? Array.Empty<(string, string)>() : new[] { ("Visible", v) }).ToList()));
+                        ("X", x), ("Y", y), ("Width", w), ("Height", Compact ? "22" : "26"), ("FontWeight", Compact ? "FontWeight.Normal" : "FontWeight.Semibold") }
+                        .Concat(Compact ? new[] { ("Size", NxFont) } : Array.Empty<(string, string)>()).Concat(v is null ? Array.Empty<(string, string)>() : new[] { ("Visible", v) }).ToList()));
                 input.Props.RemoveAll(p => p.Item1 == "AccessibleLabel");
-                input.Props.AddRange(new[] { ("X", x), ("Y", check ? y : $"{y} + 30"), ("Width", w), ("Height", ih.ToString(CultureInfo.InvariantCulture)), ("AccessibleLabel", Str(f.Title)),
+                if (Compact && input.Control is TextInput or DatePicker or ComboBox or DropDown or Radio or CheckBox) input.Props.Add(("Size", NxFont));
+                input.Props.AddRange(new[] { ("X", x), ("Y", check ? y : $"{y} + {titleH}"), ("Width", w), ("Height", ih.ToString(CultureInfo.InvariantCulture)), ("AccessibleLabel", Str(f.Title)),
                     ("DisplayMode", ReadOnly(f) is { } ro ? $"If({ro}, DisplayMode.View, Parent.DisplayMode)" : f.ReadOnly ? "DisplayMode.View" : "Parent.DisplayMode") });
                 if (v is not null) input.Props.Add(("Visible", v));
                 kids.Add(input);
                 if (f.Help is { Length: > 0 } help)
-                    kids.Add(new Y($"help_{fn}", Label, Props: new List<(string, string)> { ("Text", Str(NacFormReader.Plain(help))), ("X", x), ("Y", $"{y} + {(check ? 0 : 30) + ih + 2}"), ("Width", w),
-                        ("Height", "24"), ("Size", "11"), ("Italic", "true"), ("Color", "RGBA(96, 94, 92, 1)") }.Concat(v is null ? Array.Empty<(string, string)>() : new[] { ("Visible", v) }).ToList()));
+                    kids.Add(new Y($"help_{fn}", Label, Props: new List<(string, string)> { ("Text", Str(NacFormReader.Plain(help))), ("X", x), ("Y", $"{y} + {(check ? 0 : titleH) + ih + 2}"), ("Width", w),
+                        ("Height", Compact ? "20" : "24"), ("Size", Compact ? NxSmall : "11"), ("Italic", "true"), ("Color", "RGBA(96, 94, 92, 1)") }.Concat(v is null ? Array.Empty<(string, string)>() : new[] { ("Visible", v) }).ToList()));
                 if (req is not null && !check)
                     required.Add($"({(req == "true" ? "" : $"({req}) && ")}{(v is null ? "" : $"({v}) && ")}IsBlank({ValueOf(f)}))");
                 off += rel;
@@ -41765,19 +41794,68 @@ public sealed partial class PowerAppsYaml
     {
         var n = names[c];
         groupBars.Add($"dc_{n}");
-        var props = new List<(string, string)> { ("DataField", "\"\""), ("DisplayName", Str(c.Title)), ("Width", $"Parent.Width / 12 * {c.Span}"), ("Height", "56") };
+        var props = new List<(string, string)> { ("DataField", "\"\""), ("DisplayName", Str(c.Title)), ("Width", $"Parent.Width / 12 * {c.Span}"), ("Height", Compact ? "46" : "56") };
         if (And(outer, Visible(c)) is { } vis) props.Add(("Visible", vis));
         var toggle = open is null ? null : $"Set(varShut_{n}, {open})";
         var bar = new List<(string, string)>
         {
-            ("Text", Str(c.Title)), ("X", "20"), ("Y", "8"), ("Width", "Parent.Width - 40"), ("Height", "42"), ("Size", "13"), ("FontWeight", "FontWeight.Semibold"),
+            ("Text", Str(c.Title)), ("X", "20"), ("Y", "8"), ("Width", "Parent.Width - 40"), ("Height", Compact ? "34" : "42"), ("Size", Compact ? "11" : "13"), ("FontWeight", "FontWeight.Semibold"),
             ("Fill", form.ThemeHeader ?? "RGBA(237, 235, 233, 1)"), ("BorderColor", "RGBA(200, 200, 200, 1)"), ("BorderThickness", "1"), ("PaddingLeft", open is null ? "14" : "44"), ("Color", "RGBA(50, 50, 50, 1)"),
         };
         // (Pressed by its chevron: Studio's accessibility check has a label never pressed.)
         var kids = new List<Y> { new($"hdr_{n}", Label, Props: bar) };
         if (toggle is not null)
-            kids.Add(new Y($"chev_{n}", Icon, Props: new() { ("Icon", $"If({open}, Icon.ChevronDown, Icon.ChevronRight)"), ("OnSelect", toggle), ("X", "32"), ("Y", "19"), ("Width", "20"), ("Height", "20"), ("Color", "RGBA(50, 50, 50, 1)") }));
+            kids.Add(new Y($"chev_{n}", Icon, Props: new() { ("Icon", $"If({open}, Icon.ChevronDown, Icon.ChevronRight)"), ("OnSelect", toggle), ("X", "32"), ("Y", Compact ? "17" : "19"), ("Width", Compact ? "16" : "20"), ("Height", Compact ? "16" : "20"), ("Color", "RGBA(50, 50, 50, 1)") }));
         return new Y($"dc_{n}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: props, Children: kids);
+    }
+
+    /// <summary>
+    /// A Nintex form at Nintex's sizes (the conversion rules' Size, "nintex" unless "standard"): Power Apps' own fonts and
+    /// heights are about a third larger than Nintex's, so the form looked far bigger (fix175).
+    /// </summary>
+    bool Compact => NintexButtons && Pick("Size", "nintex") != "standard";
+
+    const string NxFont = "10.5", NxSmall = "9.5";
+
+    /// <summary>
+    /// A card at Nintex's sizes: its title 10.5 pt, not bold, with the * after it (Nintex's "Name *"); single-line inputs 32 high
+    /// and 10.5 pt; help text and the error smaller; the card as much shorter.
+    /// </summary>
+    static void CompactCard(Y card)
+    {
+        if (card.Control != Card || card.Children.Count == 0) return;
+        static void Set(Y y, string k, string v) { var i = y.Props.FindIndex(p => p.Item1 == k); if (i >= 0) y.Props[i] = (k, v); else y.Props.Add((k, v)); }
+        static string? Get(Y y, string k) => y.Props.FirstOrDefault(p => p.Item1 == k).Item2;
+        var input = card.Children.FirstOrDefault(c => c.Name.StartsWith("inp_", StringComparison.Ordinal));
+        var key = card.Children.FirstOrDefault(c => c.Name.StartsWith("key_", StringComparison.Ordinal));
+        if (input is null || key is null || Get(input, "Y") is not ("40" or "10")) return;
+        var check = input.Control == CheckBox;
+        var shrink = check ? 4 : 10;
+        if (Get(input, "Height") == "40") { Set(input, "Height", "32"); shrink += 8; }
+        Set(input, "Y", check ? "6" : "30");
+        if (input.Control is TextInput or DatePicker or ComboBox or DropDown or Radio or CheckBox or Label or Html) Set(input, "Size", NxFont);   // (the controls with a Size)
+        if (input.Control == ComboBox && Get(input, "InputTextPlaceholder") is null) Set(input, "InputTextPlaceholder", "\"\"");
+        Set(key, "Y", "6"); Set(key, "Height", "22"); Set(key, "Size", NxFont); Set(key, "FontWeight", "FontWeight.Normal");
+        foreach (var k in card.Children)
+        {
+            if (k.Name.StartsWith("star_", StringComparison.Ordinal))
+            {
+                Set(k, "X", "30 + Len(Parent.DisplayName) * 7 + 3"); Set(k, "Y", "6"); Set(k, "Height", "22"); Set(k, "Size", NxFont);
+                Set(k, "FontWeight", "FontWeight.Normal"); Set(k, "Color", "RGBA(50, 50, 50, 1)");
+            }
+            else if (k.Name.StartsWith("err_", StringComparison.Ordinal) || k.Name.StartsWith("help_", StringComparison.Ordinal))
+            {
+                if (int.TryParse(Get(k, "Y"), out var ky)) Set(k, "Y", (ky - shrink).ToString(CultureInfo.InvariantCulture));
+                Set(k, "Height", "20"); Set(k, "Size", k.Name.StartsWith("err_", StringComparison.Ordinal) ? "9" : NxSmall);
+            }
+            else if (k.Name.StartsWith("tip_", StringComparison.Ordinal))
+            {
+                Set(k, "Y", "8"); Set(k, "Width", "16"); Set(k, "Height", "16");
+                if (Get(k, "X") is { } tx) Set(k, "X", Regex.Replace(tx, @"\{?(\d+)\}?\)$", m => (int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) * 7 / 9 + 12).ToString(CultureInfo.InvariantCulture) + ")"));
+            }
+        }
+        shrink += 6;   // the error's line is 20 high, not 30
+        if (Get(card, "Height") is { } h) Set(card, "Height", int.TryParse(h, out var hv) ? Math.Max(44, hv - shrink).ToString(CultureInfo.InvariantCulture) : $"({h}) - {shrink}");
     }
 
     /// <summary>A Nintex form's buttons as Nintex lays them out and colours them.</summary>
@@ -41859,7 +41937,7 @@ public sealed partial class PowerAppsYaml
         });
         var title = new Y($"stepTitle{k}", Label, Props: new()
         {
-            ("Text", Str(form.Pages[p].Title)), ("Height", "34"), ("Size", "14"),
+            ("Text", Str(form.Pages[p].Title)), ("Height", "34"), ("Size", Compact ? "12" : "14"),
             ("FontWeight", $"If({PageNow} = {k}, FontWeight.Semibold, FontWeight.Normal)"), ("Color", "RGBA(50, 50, 50, 1)"),
         });
         return (no, title);
@@ -43038,7 +43116,8 @@ public sealed partial class PowerAppsYaml
         if (!c.Visible && c.VisibleWhen is null) return "false";
         if (c.VisibleWhen is null) return null;
         var t = Translate(c.VisibleWhen, self: c);
-        if (t is null) { Note(c, "Its show/hide rule couldn't be translated to Power Fx: it's always shown. Set its Visible in Studio."); return c.Visible ? null : "false"; }
+        // Shown, as the note says (a field hidden until its rule shows it stayed hidden for good, fix175).
+        if (t is null) { Note(c, "Its show/hide rule couldn't be translated to Power Fx: it's always shown. Set its Visible in Studio."); return null; }
         // Hidden until a rule shows it (Nintex's "visible" off, a rule "show when …"): the rule decides. (It stayed hidden
         // whatever the rule said, fix173: a contractor's end date, a quantity under its ticked checkbox never appeared.)
         return t;
@@ -43244,6 +43323,7 @@ public sealed partial class PowerAppsYaml
         if (found.Count == 0) found = all.Where(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
         if (found.Count == 0) found = all.Where(x => x.Title.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
         if (found.Count == 0) found = all.Where(x => x.Column?.Equals(name, StringComparison.OrdinalIgnoreCase) == true).ToList();
+        if (found.Count == 0) found = all.Where(x => x.Aliases.Contains(name, StringComparer.OrdinalIgnoreCase)).ToList();
         if (found.Count <= 1 || path.Count == 1) return found.FirstOrDefault();
         var via = path[^2].Trim();
         return found.FirstOrDefault(x => rowOf.TryGetValue(x, out var rep) && (rep.Name.Equals(via, StringComparison.OrdinalIgnoreCase) || rep.Title.Equals(via, StringComparison.OrdinalIgnoreCase))) ?? found[0];
