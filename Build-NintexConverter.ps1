@@ -36225,6 +36225,8 @@ public static class NxConverter
         if (form.List is null && form.ListId is { } lid && o is not null
             && (form.SiteUrl is { } su0 ? o.SiteFor(su0) ?? su0 : o.DefaultSite) is { Length: > 0 } st && o.ListTitle(st, lid) is { Length: > 0 } lt)
             form.List = lt;
+        // The list named here (the conversion's target list): its "name its list" note no longer applies (fix176).
+        if (form.List is not null) form.Notes.RemoveAll(n => n.StartsWith("Its controls are bound to SharePoint columns", StringComparison.Ordinal));
         if (form.List is null && form.ListId is { } lid2 && !form.Notes.Any(n => n.Contains(lid2, StringComparison.OrdinalIgnoreCase)))
             form.Notes.Add($"It's the form of a SharePoint list that its export names only by its ID ({lid2}), so it was converted as a start form (its controls bound to nothing): name the list for it (Smart Tool: Forms › List; Nintex Converter: the target list) and convert again, for an Edit form bound to the list.");
         return form;
@@ -36777,9 +36779,25 @@ public static class NacFormReader
         foreach (var k in new[] { "nextButtonText", "previousButtonText" })
             if (Str(root["pageSettings"]?[k]) is { Length: > 0 } bt) { if (k[0] == 'n') form.NextText = bt; else form.PreviousText = bt; }
         var byId = new Dictionary<string, NxControl>(StringComparer.Ordinal);
-        foreach (var row in Arr(root["rows"]).OfType<JsonObject>())
+        // Pages made with page breaks (rows that name no page): each break starts the next page, the form's own page when it
+        // has one there, else a page of the break's title (fix176: the breaks were controls to "add by hand").
+        static bool IsBreak(JsonNode? c) => (Str(c?["widget"]) ?? "").ToLowerInvariant() is "page-break" or "pagebreak" or "page-separator";
+        var allRows = Arr(root["rows"]).OfType<JsonObject>().ToList();
+        var byBreaks = allRows.All(r => Str(r["pageName"]) is not { Length: > 0 }) && allRows.Any(r => Arr(r["controls"]).Any(IsBreak));
+        var at = 0;
+        foreach (var row in allRows)
         {
-            var pageName = Str(row["pageName"]) is { Length: > 0 } pn ? pn : pages[0].Name;
+            if (byBreaks && Arr(row["controls"]).FirstOrDefault(IsBreak) is { } brk && pages[at].Rows.Count > 0)
+            {
+                at++;
+                if (at >= pages.Count)
+                {
+                    var bp = brk["properties"] as JsonObject;
+                    var bt = new[] { Str(bp?["pageTitle"]), Str(bp?["nextPageTitle"]), Str(bp?["text"]), Str(bp?["title"]) }.FirstOrDefault(x => x is { Length: > 0 } && !x.StartsWith("Page break", StringComparison.OrdinalIgnoreCase));
+                    pages.Add(new NxPage { Name = $"page_{at + 1}", Title = bt ?? $"Page {at + 1}" });
+                }
+            }
+            var pageName = Str(row["pageName"]) is { Length: > 0 } pn ? pn : byBreaks ? pages[at].Name : pages[0].Name;
             var page = pages.FirstOrDefault(p => p.Name == pageName) ?? pages[0];
             var controls = Row(row, form, byId);
             if (controls.Count > 0) page.Rows.Add(controls);
@@ -36820,7 +36838,7 @@ public static class NacFormReader
         foreach (var t in templates.ToList()) Rules(t, form, byId);
         templates.Clear();
         if (form.List is null && form.Controls().Count(c => c.Column?.Contains("_x00", StringComparison.Ordinal) == true) >= 2)
-            form.Notes.Add("Its controls are bound to SharePoint columns (names like Account_x0020_Manager): if it's a list's form, type the list's name for it in Smart Tool (Forms › List) and convert again, to get an Edit form bound to the list.");
+            form.Notes.Add("Its controls are bound to SharePoint columns (names like Account_x0020_Manager): if it's a list's form, name its list (Smart Tool: Forms › List; Nintex Converter: the target list) and convert again, to get an Edit form bound to the list.");
         foreach (var c in form.Controls().Where(c => c.Kind == NxControlKind.Unknown)) form.Notes.Add($"“{c.Title}”: {c.Notes.FirstOrDefault()}");
         return form;
     }
@@ -36836,6 +36854,7 @@ public static class NacFormReader
             i++;
             var widget = (Str(c["widget"]) ?? "").ToLowerInvariant();
             var p = c["properties"] as JsonObject ?? new JsonObject();
+            if (widget is "page-break" or "pagebreak" or "page-separator") continue;   // where a page starts (ReadForm)
             if (widget == "actionpanel")
             {
                 form.SubmitText = Str(p["submitButtonText"]) is { Length: > 0 } st ? st : form.SubmitText;
@@ -36866,6 +36885,8 @@ public static class NacFormReader
                 "textbox" => (Str(p["validationType"]) ?? Str(p["format"]) ?? "") switch { "email" => NxControlKind.Email, "url" or "uri" => NxControlKind.Url, _ => NxControlKind.Text },
                 "email" => NxControlKind.Email,
                 "url" => NxControlKind.Url,
+                // A SharePoint Hyperlink column's control (web address and display text): a web address (fix176: "isn't made").
+                "hyperlink" or "link" or "url-link" or "sp-hyperlink" => NxControlKind.Url,
                 "multilinetext" => (Str(p["type"]) ?? "").Equals("Rich", StringComparison.OrdinalIgnoreCase) ? NxControlKind.RichText : NxControlKind.MultiLine,
                 "number" => NxControlKind.Number,
                 "currency" => NxControlKind.Currency,
@@ -36887,7 +36908,8 @@ public static class NacFormReader
                 "hidden" => NxControlKind.Hidden,
                 "address" => NxControlKind.MultiLine,
                 "barcode" => NxControlKind.Text,
-                "multi-page" or "multipage" or "actionpanel" => NxControlKind.Space,
+                // A page break: where the next page starts (ReadForm), not a control (fix176: each was "add it by hand").
+                "multi-page" or "multipage" or "actionpanel" or "page-break" or "pagebreak" or "page-separator" => NxControlKind.Space,
                 _ => NxControlKind.Unknown,
             };
             if (ctl.Kind == NxControlKind.Unknown) ctl.Notes.Add(NxFormAdvice.ForUnknown(widget));
@@ -36907,7 +36929,22 @@ public static class NacFormReader
                 case NxControlKind.MultiChoice:
                     ctl.Choices = (Str(p["items"]) ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                         .Select(x => x.Split('|')[0].Trim()).Where(x => x.Length > 0 && !x.Equals("Select...", StringComparison.OrdinalIgnoreCase)).ToList();
-                    ctl.Buttons = (Str(p["viewType"]) ?? "1") is "0" or "2";
+                {
+                    // Shown as Nintex shows it: checkboxes, option buttons or a drop-down (fix176: every choice became a
+                    // drop-down). Choice - Multiple is checkboxes unless it says it's a drop-down (Nintex's default).
+                    var vt = Str(p["viewType"]);
+                    var hint = string.Join(" ", new[] { "displayType", "displayAs", "displayFormat", "renderAs", "controlType", "appearance", "variant", "showAs", "selectionType", "inputType", "choiceType", "display", "type", "mode" }
+                        .Select(k => Str(p[k])).Append(vt is { } v0 && !int.TryParse(v0, out _) ? v0 : null).OfType<string>()).ToLowerInvariant();
+                    if (hint.Contains("check")) { ctl.Kind = NxControlKind.MultiChoice; ctl.Buttons = true; }
+                    else if (hint.Contains("radio") || hint.Contains("option")) ctl.Buttons = true;
+                    else if (hint.Contains("drop") || hint.Contains("select") || hint.Contains("combo") || hint.Contains("picker")) ctl.Buttons = false;
+                    else ctl.Buttons = ctl.Kind == NxControlKind.MultiChoice ? vt is null or "0" or "2" : (vt ?? "1") is "0" or "2";
+                    // Side by side or one under another, and in how many columns.
+                    var lay = string.Join(" ", new[] { "layout", "optionsLayout", "optionLayout", "itemLayout", "orientation", "direction", "displayLayout", "arrangement", "alignment", "flow" }.Select(k => Str(p[k])).OfType<string>()).ToLowerInvariant();
+                    ctl.Inline = lay.Contains("horiz") || lay.Contains("inline") || lay.Contains("row") || lay.Contains("flow") || lay.Contains("wrap");
+                    foreach (var k in new[] { "columns", "columnCount", "numberOfColumns", "optionColumns", "cols" })
+                        if (p[k] is JsonValue colv && (colv.TryGetValue<int>(out var cn) || int.TryParse(Str(colv), out cn)) && cn > 0) { ctl.OptionColumns = Math.Min(cn, 8); ctl.Inline = cn > 1; break; }
+                }
                     ctl.Multi = ctl.Kind == NxControlKind.MultiChoice;
                     if (ctl.Default is "Select...") ctl.Default = null;
                     break;
@@ -36930,10 +36967,26 @@ public static class NacFormReader
                     var head = Plain(Str(p["headerText"]) ?? Str(p["header"]) ?? Str(p["groupTitle"]) ?? "");
                     ctl.NoHeader = head.Length == 0 && !Bool(p["showHeader"]);
                     ctl.Title = head.Length > 0 ? head : ctl.Title;
-                    foreach (var k in new[] { "collapsible", "isCollapsible", "allowCollapse", "canCollapse" })
-                        if (p[k] is JsonValue cv2) { ctl.Collapsible = Bool(cv2); break; }
-                    foreach (var k in new[] { "collapsed", "isCollapsed", "defaultCollapsed", "startCollapsed", "collapsedByDefault" })
-                        if (p[k] is JsonValue cv3) { ctl.Collapsed = Bool(cv3); break; }
+                    // Collapsible, and collapsed by default only when it is: Nintex keeps "Collapsed by default" (Yes unless
+                    // changed) on a group that isn't collapsible too, and every such group was folded (fix176: Pricing
+                    // Requirements open in Nintex, folded in the app). A group that doesn't say whether it's collapsible keeps
+                    // its chevron and starts open.
+                    bool? collapsible = null, collapsed = null;
+                    foreach (var (k, v) in p)
+                    {
+                        if (v is not JsonValue) continue;
+                        var lk = k.ToLowerInvariant();
+                        if (lk.Contains("collapsib") || lk is "allowcollapse" or "cancollapse" or "enablecollapse" or "collapse" or "expandable" or "isexpandable" or "allowcollapsing")
+                            collapsible ??= Bool(v);
+                        else if (lk.Contains("collapsed") || lk is "startcollapsed" or "collapsedefault")
+                            collapsed ??= Bool(v);
+                        else if (lk is "expanded" or "isexpanded" or "defaultexpanded" or "expandedbydefault" or "startexpanded")
+                            collapsed ??= !Bool(v);
+                        else if (lk is "defaultstate" or "initialstate" or "state" && Str(v) is { } st)
+                            collapsed ??= st.Contains("collaps", StringComparison.OrdinalIgnoreCase);
+                    }
+                    if (collapsible is { } cb) ctl.Collapsible = cb;
+                    ctl.Collapsed = collapsible == true && (collapsed ?? true);   // (Nintex's "Collapsed by default" is Yes unless changed)
                     foreach (var r in Arr(p["rows"]).OfType<JsonObject>()) { var inner = Row(r, form, byId); if (inner.Count > 0) ctl.Rows.Add(inner); }
                     ctl.Column = null;
                     break;
@@ -37423,7 +37476,9 @@ public static class NxFormAdvice
             var x when x.Contains("userprofile") || x.Contains("user-profile") => "use Office365Users.UserProfileV2 (or MyProfileV2) in the control's Default",
             var x when x.Contains("recurrence") => "add Drop downs for the pattern and a Date picker for the end, saved to their own columns",
             var x when x.Contains("barcode") || x.Contains("qr") => "add a Barcode reader control (works in the Power Apps mobile app)",
-            var x when x.Contains("ink") || x.Contains("drawing") => "add a Pen input control and save its Image",
+            // (Inking: "hyperlink" contains "ink" too, and was told to be a pen, fix176.)
+            var x when x is "ink" or "inking" || x.Contains("ink-") || x.Contains("pen-input") || x.Contains("drawing") => "add a Pen input control and save its Image",
+            var x when x.Contains("hyperlink") || x.Contains("link") => "add a Text input for the web address (and one for its display text) saved to the column",
             var x when x.Contains("embed") || x.Contains("iframe") || x.Contains("web-content") => "show the page with an HTML text control's link, or Launch() it in a button",
             var x when x.Contains("contenttype") || x.Contains("content-type") => "choose the content type with a Drop down and set the item's Content type column",
             var x when x.Contains("validationsummary") || x.Contains("validation") => "Power Apps shows each card's error under it; add a Label listing the errors at the top if needed",
@@ -37437,6 +37492,7 @@ public static class NxFormAdvice
 }
 '@
 Put 'engine/src/Toolkit.Core/Nintex/NxFormula.cs' 'lf,nl' @'
+using System.Text.RegularExpressions;
 using System.Globalization;
 using System.Text;
 
@@ -37759,6 +37815,12 @@ public static class NxFormula
             return depth == 0;
         }
 
+        /// <summary>A .NET date format ("MM/dd/yyyy HH:mm tt") as Power Fx's ("mm/dd/yyyy hh:mm AM/PM"): month is m, hour h.</summary>
+        static string DateFormat(string literal) => Regex.Replace(literal, "M+|H+|tt", m => m.Value switch
+        {
+            "tt" => "AM/PM", var x when x[0] == 'M' => x.ToLowerInvariant(), var x => x.ToLowerInvariant(),
+        });
+
         /// <summary>A text literal ("…").</summary>
         static bool IsText(string e) => e.Length >= 2 && e[0] == '"' && e[^1] == '"' && !e[1..^1].Replace("\"\"", "").Contains('"');
 
@@ -37794,7 +37856,10 @@ public static class NxFormula
                 "converttostring" or "tostring" or "string" => $"Text({One()})",
                 "now" when a.Count == 0 => "Now()",
                 "today" when a.Count == 0 => "Today()",
-                "formatdate" when a.Count is 1 or 2 => a.Count == 2 ? $"Text({a[0]}, {a[1]})" : $"Text({a[0]})",
+                // Nintex's date functions (dateNow, dateToday…: fix176, "couldn't be translated") and its .NET date formats.
+                "datenow" or "currentdatetime" or "getdate" when a.Count == 0 => "Now()",
+                "datetoday" or "todaydate" or "currentdate" when a.Count == 0 => "Today()",
+                "formatdate" or "formatdatetime" or "datetostring" when a.Count is 1 or 2 => a.Count == 2 ? $"Text({a[0]}, {(IsText(a[1]) ? DateFormat(a[1]) : a[1])})" : $"Text({a[0]})",
                 "concat" when a.Count >= 1 => "Concatenate(" + string.Join(", ", a) + ")",
                 "abs" => $"Abs({One()})",
                 "mod" when a.Count == 2 => $"Mod({a[0]}, {a[1]})",
@@ -38668,6 +38733,10 @@ public sealed class NxControl
     public bool Multi { get; set; }
     /// <summary>Choices shown as option buttons / check boxes instead of a drop-down.</summary>
     public bool Buttons { get; set; }
+    /// <summary>Its options side by side, wrapping (Nintex's horizontal layout), rather than one under another (fix176).</summary>
+    public bool Inline { get; set; }
+    /// <summary>The columns its options are in, when Nintex says (0: one under another, or side by side when Inline).</summary>
+    public int OptionColumns { get; set; }
     public string? Help { get; set; }
     /// <summary>Its tooltip (Nintex's (i) beside the title), apart from its help text shown under it (fix173).</summary>
     public string? Tip { get; set; }
@@ -41082,7 +41151,8 @@ public sealed partial class PowerAppsYaml
             output.Notes.Insert(0, $"Dataverse tables: when the app first opens in Studio, add {string.Join(", ", dvt.Uses)} (Data › Add data › Dataverse; the tables script makes them). Its formulas use them by name and work once they're added.");
         // (Groups' notes too: a group's rule that couldn't be translated was never said, fix175.)
         foreach (var c in form.Controls().Where(c => c.Kind != NxControlKind.Space)) foreach (var n in c.Notes) if (!output.Notes.Contains($"{c.Title}: {n}")) output.Notes.Add($"{c.Title}: {n}");
-        output.Notes.AddRange(form.Notes.Where(n => !output.Notes.Contains(n)));
+        // (A control's own note said once: the form's copy of it, “Title”: note, was a second line, fix176.)
+        output.Notes.AddRange(form.Notes.Where(n => !output.Notes.Contains(n) && !output.Notes.Contains(Regex.Replace(n, "^“(.*?)”: ", "$1: "))));
         if (unbound > 0)
             output.Notes.Add($"{unbound} control{(unbound == 1 ? " isn't" : "s aren't")} bound to a column of the list (in Nintex too): {(unbound == 1 ? "it's" : "they're")} in the form as cards bound to nothing, shown, checked and used by its rules and formulas as in Nintex, but not saved with the item themselves; a column a formula fills from them is.");
         var notConverted = controls.Count(c => c.Kind is NxControlKind.Unknown || c.Notes.Any(n => n.Contains("isn't converted", StringComparison.Ordinal)));
@@ -41101,6 +41171,15 @@ public sealed partial class PowerAppsYaml
     static void Note(NxControl c, string text) { if (!c.Notes.Contains(text)) c.Notes.Add(text); }
 
     /// <summary>A list's column of several values (choices, people, lookups): saved after the form (see CardsFor).</summary>
+    /// <summary>Choice - Multiple shown as Nintex's checkboxes (not a drop-down): a gallery of checkboxes (fix176).</summary>
+    bool Boxes(NxControl c) => c.Kind == NxControlKind.MultiChoice && c.Buttons && !c.Terms && !rowOf.ContainsKey(c) && !Dv(c) && Pick("Choice", "auto") is not ("dropdown" or "combobox");
+
+    /// <summary>The choices ticked in a checkbox list, as a table of Value (as a combo box's SelectedItems).</summary>
+    string Ticked(NxControl c) => $"ForAll(Filter(inp_{names[c]}.AllItems, chk_{names[c]}.Value) As t, {{Value: t.Value}})";
+
+    /// <summary>A choice input's picks (a table of Value): a combo box's SelectedItems, or the ticked checkboxes.</summary>
+    string Picks(NxControl c) => Boxes(c) ? Ticked(c) : $"inp_{names[c]}.SelectedItems";
+
     bool MultiColumn(NxControl c) => ListForm && !rowOf.ContainsKey(c) && c.Column is not null && !TextBacked(c) && !LookupAsText(c) && (c.Kind == NxControlKind.MultiChoice || c.Multi && c.Kind is NxControlKind.Person or NxControlKind.Lookup or NxControlKind.Choice);
 
     /// <summary>Columns of several values and what saves them: Patch'd onto the saved item (frmMain.OnSuccess).</summary>
@@ -41402,7 +41481,7 @@ public sealed partial class PowerAppsYaml
         // A column of several (choices, people, lookups): a pasted card's value is one record ("Expected Record value"), so
         // the card isn't bound; the picks are saved with the item when the form has saved it (frmMain.OnSuccess, Patch).
         var several = MultiColumn(c);
-        if (several) { savedAfter.Add((field, $"inp_{n}.SelectedItems")); variant = "ClassicTextualEdit"; }
+        if (several) { savedAfter.Add((field, Picks(c))); variant = "ClassicTextualEdit"; }
         if (setBy is not null && input.Props is { } ip && ip.FindIndex(p => p.Item1 == "DefaultSelectedItems") is var di and >= 0)
         {
             // A column of several: its picks are the input's own (the card isn't bound), so the rules set them there. One kept
@@ -42876,6 +42955,31 @@ public sealed partial class PowerAppsYaml
                 return ("ClassicComboBoxEdit", new($"inp_{n}", DropDown, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? $"ThisItem.{col}.Value" : dflt), ("AllowEmptySelection", "true"), ("Height", "40") }), $"inp_{n}.Selected", 110);
             combo = how == "combobox";
         }
+        if (Boxes(c))
+        {
+            // Nintex's checkboxes (Choice - Multiple shown as checkboxes): a checkbox per choice, one under another or side by
+            // side in columns as Nintex lays them out (fix176: every choice was a drop-down). Each knows if it's ticked from
+            // the item (the gallery's Items are read in the card, where ThisItem is the form's item).
+            var count = Math.Max(1, c.Choices.Count > 0 ? c.Choices.Count : 4);
+            var longest = c.Choices.Count > 0 ? c.Choices.Max(x => x.Length) : 16;
+            var cellW = (int)Math.Ceiling(longest * (Compact ? 6.0 : 7.2)) + 40;   // (about a letter's width at its size, and the box)
+            var cols = !c.Inline ? 1 : c.OptionColumns > 0 ? Math.Min(c.OptionColumns, count) : Math.Clamp((1200 / 12 * c.Span - 60) / cellW, 1, Math.Min(count, 10));
+            var ts = Compact ? 30 : 36;
+            var galH = (int)Math.Ceiling(count / (double)cols) * ts + 4;
+            var on = MultiColumn(c) ? $"o.Value in ThisItem.{col}.Value" : $"o.Value in Split(Text({dflt}), \";\").Value";
+            var gal = new Y($"inp_{n}", Gallery, Variant: "Vertical", Props: new()
+            {
+                ("Items", $"ForAll({Choices()} As o, {{Value: o.Value, On: {on}}})"), ("WrapCount", cols.ToString(CultureInfo.InvariantCulture)),
+                ("TemplateSize", ts.ToString(CultureInfo.InvariantCulture)), ("TemplatePadding", "0"), ("ShowScrollbar", "false"),
+                ("Height", c.Choices.Count > 0 ? galH.ToString(CultureInfo.InvariantCulture) : $"RoundUp(CountRows(Self.AllItems) / {cols}, 0) * {ts} + 4"),
+                ("AccessibleLabel", Str(c.Title)),
+            }, Children: new()
+            {
+                new($"chk_{n}", CheckBox, Props: new() { ("Text", "ThisItem.Value"), ("Default", "ThisItem.On"), ("X", "0"), ("Y", "0"), ("Width", "Parent.TemplateWidth - 4"),
+                    ("Height", (ts - 2).ToString(CultureInfo.InvariantCulture)), ("Size", Compact ? NxFont : "13"), ("DisplayMode", "Parent.DisplayMode") }),
+            });
+            return ("ClassicTextualEdit", gal, MultiColumn(c) ? Ticked(c) : $"Concat({Ticked(c)}, Value, \";\")", 70 + galH);
+        }
         switch (c.Kind)
         {
             case NxControlKind.Number:
@@ -42896,6 +43000,10 @@ public sealed partial class PowerAppsYaml
                 return ("ClassicDateEdit", new($"inp_{n}", DatePicker, Props: new() { ("DefaultDate", dflt), ("InputTextPlaceholder", DateHint), ("Height", "40") }), $"inp_{n}.SelectedDate", 110);
             case NxControlKind.YesNo:
                 return ("ClassicToggleEdit", new($"inp_{n}", Toggle, Props: new() { ("Default", dflt), ("Height", "40") }), $"inp_{n}.Value", 110);
+            case NxControlKind.Choice when c.Buttons && !combo && c.Inline:
+                // Nintex's option buttons side by side (fix176).
+                return ("ClassicComboBoxEdit", new($"inp_{n}", Radio, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? $"ThisItem.{col}.Value" : dflt), ("Layout", "Layout.Horizontal"), ("Height", "40") }),
+                        $"inp_{n}.Selected", 110);
             case NxControlKind.Choice when c.Buttons && !combo:
                 return ("ClassicComboBoxEdit", new($"inp_{n}", Radio, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? $"ThisItem.{col}.Value" : dflt), ("Layout", "Layout.Vertical"), ("Height", RadioHeight(c.Choices.Count).ToString(CultureInfo.InvariantCulture)) }),
                         $"inp_{n}.Selected", 80 + RadioHeight(c.Choices.Count));
@@ -43093,6 +43201,7 @@ public sealed partial class PowerAppsYaml
             NxControlKind.Choice or NxControlKind.MultiChoice when Dv(c) => $"Concat({n}.SelectedItems, Text(Value), \";\")",
             NxControlKind.Lookup when Dv(c) && !c.Multi => $"{n}.Selected.{Quote(c.LookupColumn ?? form.Dataverse!.PrimaryName)}",
             NxControlKind.Person when Dv(c) && !c.Multi => $"{n}.Selected.internalemailaddress",
+            NxControlKind.MultiChoice when Boxes(c) => $"Concat({Ticked(c)}, Value, \";\")",
             NxControlKind.Choice when c.Buttons => $"{n}.Selected.Value",
             NxControlKind.Choice or NxControlKind.Lookup when !c.Multi => $"{n}.Selected.Value",
             NxControlKind.Choice or NxControlKind.MultiChoice or NxControlKind.Lookup => $"Concat({n}.SelectedItems, Value, \";\")",
@@ -43150,7 +43259,7 @@ public sealed partial class PowerAppsYaml
         foreach (var c in Answers().Where(c => !ListForm && c.Kind is not (NxControlKind.Calculated or NxControlKind.Repeating)))
             if (Required(c) is { } r) empty.Add((r == "true" ? $"IsBlank({ValueOf(c)})" : $"And({r}, IsBlank({ValueOf(c)}))", c.Title));
         foreach (var c in Answers().Where(MultiColumn))
-            if (Required(c) is { } r) empty.Add((r == "true" ? $"IsEmpty(inp_{names[c]}.SelectedItems)" : $"And({r}, IsEmpty(inp_{names[c]}.SelectedItems))", c.Title));
+            if (Required(c) is { } r) empty.Add((r == "true" ? $"IsEmpty({Picks(c)})" : $"And({r}, IsEmpty({Picks(c)}))", c.Title));
         // A repeating section's required field: in each row someone filled in (a row left as it was added isn't counted), and
         // only while the section is shown (its show/hide rule; a hidden section can't be filled in).
         foreach (var rep in Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))))
