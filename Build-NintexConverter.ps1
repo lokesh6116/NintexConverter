@@ -36694,6 +36694,48 @@ public static class NacFormReader
         return false;
     }
 
+    /// <summary>
+    /// The form's theme (Nintex's Styles): its primary or button colour, its group headers' and its background, wherever the
+    /// export keeps them (theme, styles, formStyles, settings › theme), as Power Fx RGBA (fix174).
+    /// </summary>
+    static void Theme(JsonNode root, NxForm form)
+    {
+        var places = new[] { root["theme"], root["styles"], root["style"], root["formStyles"], root["formTheme"], root["settings"]?["theme"], root["settings"]?["styles"], root["pageSettings"]?["theme"] };
+        void Walk(JsonNode? n, int depth)
+        {
+            if (n is not JsonObject o || depth > 3) return;
+            foreach (var (k, v) in o)
+            {
+                if (v is JsonObject) { Walk(v, depth + 1); continue; }
+                if (v is not JsonValue || Color(Str(v)) is not { } rgba) continue;
+                var key = k.ToLowerInvariant();
+                if (key.Contains("text") || key.Contains("font") || key.Contains("border")) continue;
+                if (form.ThemeHeader is null && (key.Contains("header") || key.Contains("group") || key.Contains("section") || key.Contains("panel"))) form.ThemeHeader = rgba;
+                else if (form.ThemePrimary is null && (key.Contains("primary") || key.Contains("accent") || key.Contains("brand") || key.Contains("button") || key.Contains("theme"))) form.ThemePrimary = rgba;
+                else if (form.ThemeBackground is null && (key.Contains("background") || key.Contains("canvas"))) form.ThemeBackground = rgba;
+            }
+        }
+        foreach (var p in places) Walk(p, 0);
+    }
+
+    /// <summary>A CSS colour (#rgb, #rrggbb, #rrggbbaa, rgb(), rgba()) as Power Fx RGBA; null when it isn't one.</summary>
+    internal static string? Color(string? css)
+    {
+        if (css is null) return null;
+        var t = css.Trim();
+        var m = Regex.Match(t, @"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$");
+        if (m.Success)
+        {
+            var h = m.Groups[1].Value;
+            if (h.Length == 3) h = string.Concat(h.Select(c => $"{c}{c}"));
+            int B(int i) => Convert.ToInt32(h.Substring(i, 2), 16);
+            var a = h.Length == 8 ? (B(6) / 255.0).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) : "1";
+            return $"RGBA({B(0)}, {B(2)}, {B(4)}, {a})";
+        }
+        m = Regex.Match(t, @"^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+)\s*)?\)$", RegexOptions.IgnoreCase);
+        return m.Success ? $"RGBA({m.Groups[1].Value}, {m.Groups[2].Value}, {m.Groups[3].Value}, {(m.Groups[4].Success ? m.Groups[4].Value : "1")})" : null;
+    }
+
     public static bool IsForm(JsonNode? root) => root is JsonObject o && o["rows"] is JsonArray && (o["formType"] is not null || o["ruleGroups"] is not null || o["pageSettings"] is not null);
 
     public static NxForm Read(string json, string? fileName = null)
@@ -36723,6 +36765,9 @@ public static class NacFormReader
         var pages = Arr(root["pageSettings"]?["pages"]).OfType<JsonObject>().Select(p => new NxPage { Name = Str(p["name"]) ?? "page_default", Title = Str(p["title"]) ?? "Page" }).ToList();
         if (pages.Count == 0) pages.Add(new NxPage { Name = "page_default", Title = form.Name });
         form.VerticalPages = VerticalPages(root);
+        Theme(root, form);
+        foreach (var k in new[] { "nextButtonText", "previousButtonText" })
+            if (Str(root["pageSettings"]?[k]) is { Length: > 0 } bt) { if (k[0] == 'n') form.NextText = bt; else form.PreviousText = bt; }
         var byId = new Dictionary<string, NxControl>(StringComparer.Ordinal);
         foreach (var row in Arr(root["rows"]).OfType<JsonObject>())
         {
@@ -36787,6 +36832,8 @@ public static class NacFormReader
             {
                 form.SubmitText = Str(p["submitButtonText"]) is { Length: > 0 } st ? st : form.SubmitText;
                 form.CancelText = Str(p["cancelButtonText"]) is { Length: > 0 } ct ? ct : form.CancelText;
+                form.NextText = Str(p["nextButtonText"]) is { Length: > 0 } nt ? nt : form.NextText;
+                form.PreviousText = (Str(p["previousButtonText"]) ?? Str(p["prevButtonText"]) ?? Str(p["backButtonText"])) is { Length: > 0 } pt ? pt : form.PreviousText;
                 continue;
             }
             var ctl = new NxControl
@@ -36836,6 +36883,9 @@ public static class NacFormReader
                 _ => NxControlKind.Unknown,
             };
             if (ctl.Kind == NxControlKind.Unknown) ctl.Notes.Add(NxFormAdvice.ForUnknown(widget));
+            if (ctl.Kind == NxControlKind.YesNo)
+                foreach (var k in new[] { "displayType", "displayAs", "viewType", "style", "type", "appearance", "variant", "showAs" })
+                    if (Str(p[k]) is { } yv && (yv.Contains("switch", StringComparison.OrdinalIgnoreCase) || yv.Contains("toggle", StringComparison.OrdinalIgnoreCase))) { ctl.Switch = true; break; }
             if (widget == "address") ctl.Notes.Add("An address: one multiple-lines box (street, city, postcode on their lines); split it into text inputs if the parts are kept apart.");
             if (widget == "barcode") ctl.Notes.Add("A barcode: a text input people can type into; add Power Apps' Barcode reader control beside it (its OnScan sets this box) for scanning on a phone.");
             if (widget is "managed-metadata" or "managedmetadata" or "taxonomy" or "term-picker")
@@ -37025,7 +37075,8 @@ public static class NacFormReader
         var fmv = Str(ident?["variableId"]) is { } vid && vid.StartsWith("__fmv_", StringComparison.Ordinal) ? $"[Form mode].[Is {vid[6..]} mode]" : null;
         var left = fmv ?? Str(ident?["raw"]) ?? ((Str(ident?["variableId"]) ?? Str(ident?["name"])) is { } nm ? $"[Form].[{nm}]" : Str(w["identifier"]) is { } idn ? $"[Form].[{idn}]" : null);
         if (left is null) return null;
-        var right = w["value"] is JsonValue rv ? (rv.TryGetValue<string>(out var s) ? "\"" + s.Replace("\"", "\"\"") + "\"" : rv.ToJsonString()) : "\"\"";
+        // "true"/"false" as text (a yes/no compared with true): the boolean, else a ticked checkbox never matched (fix174).
+        var right = w["value"] is JsonValue rv ? (rv.TryGetValue<string>(out var s) ? (s.Trim().ToLowerInvariant() is "true" or "false" ? s.Trim().ToLowerInvariant() : "\"" + s.Replace("\"", "\"\"") + "\"") : rv.ToJsonString()) : "\"\"";
         return code switch
         {
             var c when c.EndsWith("is-true") => left,
@@ -38606,6 +38657,8 @@ public sealed class NxControl
     public bool NoHeader { get; set; }
     public bool Collapsible { get; set; } = true;
     public bool Collapsed { get; set; }
+    /// <summary>A yes/no shown as a switch in Nintex (else Nintex's checkbox with its label beside it, fix174).</summary>
+    public bool Switch { get; set; }
     public int? MaxLength { get; set; }
     /// <summary>A repeating section's minimum rows (its bin hides at that many; fix172).</summary>
     public int MinRows { get; set; }
@@ -38692,6 +38745,12 @@ public sealed class NxForm
     public string? Workflow { get; set; }
     public string SubmitText { get; set; } = "Submit";
     public string CancelText { get; set; } = "Cancel";
+    /// <summary>The page buttons' texts (Nintex: Next, Previous) and the form's theme colours as Power Fx RGBA (null: none in the export), fix174.</summary>
+    public string? NextText { get; set; }
+    public string? PreviousText { get; set; }
+    public string? ThemePrimary { get; set; }
+    public string? ThemeHeader { get; set; }
+    public string? ThemeBackground { get; set; }
     public List<string> Notes { get; set; } = new();
     public string? NotReadable { get; set; }
     /// <summary>The form's own JavaScript and CSS (classic designer), kept for whoever rebuilds what they did.</summary>
@@ -40928,6 +40987,7 @@ public sealed partial class PowerAppsYaml
         if (!ListForm) onVisible.Add("Set(varSubmitted, false)");
         if (!ListForm) onVisible.AddRange(Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))).Select(r => $"ClearCollect({Col(r)}, {Record(r)})"));
         if (ListForm) onVisible.AddRange(Repeats().Select(LoadRows));
+        foreach (var g in collapsedGroups) onVisible.Add($"Set(varShut_{g}, true)");
         if (ListForm) StudioNames(screen, onVisible);
         var body = new StringBuilder();
         foreach (var y in screen) Render(body, y, 6);
@@ -41113,6 +41173,7 @@ public sealed partial class PowerAppsYaml
         // Each button as wide as its text on one line ("Send for approval" wrapped at 150), lined up from the right.
         var cw = int.Parse(ButtonWidth(form.CancelText), CultureInfo.InvariantCulture);
         var sw = int.Parse(ButtonWidth(form.SubmitText), CultureInfo.InvariantCulture);
+        if (NintexButtons) return NintexFooter(items, submit, cw, sw);
         var submitProps = new List<(string, string)> { ("Text", Str(form.SubmitText)), ("OnSelect", submit), ("X", $"Parent.Width - {20 + cw + 20 + sw}"), ("Y", "Parent.Height - 60"), ("Width", sw.ToString(CultureInfo.InvariantCulture)), ("Height", "40") };
         if (Paged) submitProps.Add(("Visible", $"{PageNow} = {form.Pages.Count}"));
         if (Browse) submitProps.Add(("DisplayMode", "If(frmMain.Mode = FormMode.View, DisplayMode.Disabled, DisplayMode.Edit)"));
@@ -41223,8 +41284,18 @@ public sealed partial class PowerAppsYaml
                 // at their widths within it (a group of half the form: half-width fields, beside what's next to it). A group
                 // without a title is a box: its cards bordered (fix173: one bar per group, full width, nothing collapsible).
                 var gn = names[c];
-                var open = !c.NoHeader && c.Collapsible ? $"!Coalesce(varShut_{gn}, {(c.Collapsed ? "true" : "false")})" : null;
+                // Open in Studio (its cards can be edited there); a group Nintex shows folded folds when the app opens (fix174:
+                // folded from the start, its cards couldn't be seen in Studio).
+                var open = !c.NoHeader && c.Collapsible ? $"!Coalesce(varShut_{gn}, false)" : null;
+                if (open is not null && c.Collapsed) collapsedGroups.Add(gn);
                 var inner = And(And(outer, Visible(c)), open);
+                // Nintex's box of fields beside another (quantities beside their checkbox): one bordered card, its fields one under
+                // another inside it, as Nintex shows it (separate cards flowed into the form's two columns, fix174).
+                if (c.NoHeader && BoxRows(c) is { } boxRows)
+                {
+                    yield return BoxCard(c, outer, boxRows);
+                    yield break;
+                }
                 if (!c.NoHeader) yield return GroupBar(c, outer, open);
                 foreach (var row in c.Rows)
                     foreach (var x in row)
@@ -41232,6 +41303,9 @@ public sealed partial class PowerAppsYaml
                         {
                             if (c.NoHeader && y.Control == Card && !y.Props.Any(p => p.Item1 == "BorderThickness"))
                                 y.Props.AddRange(new[] { ("BorderColor", "RGBA(200, 200, 200, 1)"), ("BorderThickness", "1") });
+                            // Its group's name in the card's name (Backpacks_Dog500ml_DataCard1): the tree view lists a form's cards
+                            // flat (a form holds only cards), so the name says where each belongs (fix174).
+                            if (!c.NoHeader && y.Control == Card) cardGroup.TryAdd(y.Name, gn);
                             yield return y;
                         }
                 yield break;
@@ -41298,6 +41372,7 @@ public sealed partial class PowerAppsYaml
         if (c.ValueFormula is { } vf2 && setBy is null)
             Note(c, $"The rule “{c.ValueRule}” sets its value{(Translate(vf2, self: c) is { } vfx ? $" ({vfx})" : "")}: a list's form keeps the item's value, so set the card's Update (or the input's Default) by hand if it should.");
         var (variant, input, update, height) = Input(c, "Parent.Default", list: true);
+        if (input.Control == CheckBox) height -= 30;   // its label is its own (the card's title hides)
         var req = Required(c);
         // A column of several (choices, people, lookups): a pasted card's value is one record ("Expected Record value"), so
         // the card isn't bound; the picks are saved with the item when the form has saved it (frmMain.OnSuccess, Patch).
@@ -41341,6 +41416,7 @@ public sealed partial class PowerAppsYaml
     {
         var n = names[c];
         var (variant, input, update, height) = Input(c, Computed(c) ?? Default(c), list: false);
+        if (input.Control == CheckBox) height -= 30;   // its label is its own (the card's title hides)
         var props = new List<(string, string)>
         {
             ("DataField", "\"\""), ("DisplayName", Str(c.Title)), ("Required", Required(c) ?? "false"), ("Update", update),
@@ -41377,10 +41453,13 @@ public sealed partial class PowerAppsYaml
                 bool Has(string pre) => y.Children.Any(c => c.Name == pre + n);
                 // The value: the card's input, or a repeating section's gallery of rows.
                 var value = Has("inp_") ? "inp_" : Has("gal_") ? "gal_" : null;
-                if (Has("star_") && Has("err_") && value is not null && Has("key_"))
+                var group = cardGroup.TryGetValue(y.Name, out var g) && g != n ? g + "_" : "";
+                if (groupBars.Contains(y.Name)) map[y.Name] = Free($"{group}{n}_Group");
+                else if (boxCards.Contains(y.Name)) map[y.Name] = Free($"{group}{n}_Box");
+                else if (Has("star_") && Has("err_") && value is not null && Has("key_"))
                 {
                     k++;
-                    map[$"dc_{n}"] = Free($"{n}_DataCard1");
+                    map[$"dc_{n}"] = Free($"{group}{n}_DataCard1");
                     map[$"star_{n}"] = Free($"StarVisible{k}");
                     map[$"err_{n}"] = Free($"ErrorMessage{k}");
                     map[$"{value}{n}"] = Free($"DataCardValue{k}");
@@ -41414,6 +41493,13 @@ public sealed partial class PowerAppsYaml
     List<Y> CardKids(string n, Y input, int errorY, NxControl? c = null)
     {
         var kids = CardKids4(n, input, errorY + (c?.Help is { Length: > 0 } ? HelpHeight : 0));
+        if (input.Control == CheckBox)
+        {
+            // Nintex's checkbox: the box and its label at the card's top, no title over it.
+            var at = input.Props.FindIndex(p => p.Item1 == "Y");
+            if (at >= 0) input.Props[at] = ("Y", "10");
+            kids.First(k => k.Name == $"key_{n}").Props.Add(("Visible", "false"));
+        }
         // Nintex's help text under the control (italic, grey) and its tooltip as the (i) beside the title (fix173).
         if (c?.Help is { Length: > 0 } help)
             kids.Add(new Y($"help_{n}", Label, Props: new() { ("Text", Str(NacFormReader.Plain(help))), ("X", "30"), ("Y", errorY.ToString(CultureInfo.InvariantCulture)), ("Width", "Parent.Width - 60"),
@@ -41590,23 +41676,157 @@ public sealed partial class PowerAppsYaml
         return list;
     }
 
+    readonly List<string> collapsedGroups = new();
+    readonly Dictionary<string, string> cardGroup = new(StringComparer.Ordinal);
+    readonly HashSet<string> groupBars = new(StringComparer.Ordinal), boxCards = new(StringComparer.Ordinal);
+
+    /// <summary>An untitled group's rows when it can be one card: only fields not bound to columns, of kinds a card can stack.</summary>
+    static List<List<NxControl>>? BoxRows(NxControl box)
+    {
+        var rows = box.Rows.Where(r => r.Count > 0).ToList();
+        if (rows.Count == 0) return null;
+        foreach (var f in rows.SelectMany(r => r))
+            if (f.Column is not null || f.Kind is not (NxControlKind.Text or NxControlKind.Number or NxControlKind.Currency or NxControlKind.Email or NxControlKind.Url
+                    or NxControlKind.Choice or NxControlKind.Date or NxControlKind.DateTime or NxControlKind.YesNo or NxControlKind.MultiLine)
+                || f.Kind == NxControlKind.Choice && f.Multi || f.ValueFormula is not null)
+                return null;
+        return rows;
+    }
+
+    /// <summary>
+    /// Nintex's untitled box of fields as one bordered card: each row of fields at its widths, each field's title over its input
+    /// and its help text under it, rows one under another (a row whose fields are all hidden takes no room). Required fields
+    /// keep the form from submitting while empty (the card's Update is blank then) (fix174).
+    /// </summary>
+    Y BoxCard(NxControl box, string? outer, List<List<NxControl>> rows)
+    {
+        var n = names[box];
+        boxCards.Add($"dc_{n}");
+        var kids = new List<Y>();
+        var required = new List<string>();
+        var y = "14";
+        foreach (var row in rows)
+        {
+            var off = 0;
+            var tallest = 0;
+            var shown = new List<string>();
+            var always = false;
+            foreach (var f in row)
+            {
+                var fn = names[f];
+                var (_, input, _, _) = Input(f, Computed(f) ?? Default(f), list: false);
+                unbound++;
+                var ih = input.Props.FirstOrDefault(p => p.Item1 == "Height") is { Item2: { } hs } && int.TryParse(hs, out var hv) ? hv : 40;
+                input.Props.RemoveAll(p => p.Item1 is "Height" or "X" or "Y" or "Width");
+                var check = input.Control == CheckBox;
+                var block = (check ? 0 : 30) + ih + (f.Help is { Length: > 0 } ? HelpHeight : 0) + 14;
+                tallest = Math.Max(tallest, block);
+                var v = Visible(f);
+                if (v is null) always = true; else shown.Add(v);
+                // Its width within the box (its share of the form was worked out for cards: ScaleSpans).
+                var rel = Math.Clamp((int)Math.Round(f.Span * 12.0 / Math.Max(1, box.Span), MidpointRounding.AwayFromZero), 1, 12 - Math.Min(off, 11));
+                var x = $"20 + (Parent.Width - 40) * {off} / 12";
+                var w = $"(Parent.Width - 40) * {rel} / 12 - 12";
+                var req = Required(f);
+                if (!check)
+                    kids.Add(new Y($"key_{fn}", Label, Props: new List<(string, string)> { ("Text", Str(f.Title) + (req is "true" ? " & \" *\"" : req is not null ? $" & If({req}, \" *\", \"\")" : "")),
+                        ("X", x), ("Y", y), ("Width", w), ("Height", "26"), ("FontWeight", "FontWeight.Semibold") }.Concat(v is null ? Array.Empty<(string, string)>() : new[] { ("Visible", v) }).ToList()));
+                input.Props.RemoveAll(p => p.Item1 == "AccessibleLabel");
+                input.Props.AddRange(new[] { ("X", x), ("Y", check ? y : $"{y} + 30"), ("Width", w), ("Height", ih.ToString(CultureInfo.InvariantCulture)), ("AccessibleLabel", Str(f.Title)),
+                    ("DisplayMode", ReadOnly(f) is { } ro ? $"If({ro}, DisplayMode.View, Parent.DisplayMode)" : f.ReadOnly ? "DisplayMode.View" : "Parent.DisplayMode") });
+                if (v is not null) input.Props.Add(("Visible", v));
+                kids.Add(input);
+                if (f.Help is { Length: > 0 } help)
+                    kids.Add(new Y($"help_{fn}", Label, Props: new List<(string, string)> { ("Text", Str(NacFormReader.Plain(help))), ("X", x), ("Y", $"{y} + {(check ? 0 : 30) + ih + 2}"), ("Width", w),
+                        ("Height", "24"), ("Size", "11"), ("Italic", "true"), ("Color", "RGBA(96, 94, 92, 1)") }.Concat(v is null ? Array.Empty<(string, string)>() : new[] { ("Visible", v) }).ToList()));
+                if (req is not null && !check)
+                    required.Add($"({(req == "true" ? "" : $"({req}) && ")}{(v is null ? "" : $"({v}) && ")}IsBlank({ValueOf(f)}))");
+                off += rel;
+            }
+            var rowShown = always || shown.Count == 0 ? null : string.Join(" || ", shown.Select(s => $"({s})"));
+            y = $"{y} + {(rowShown is null ? tallest.ToString(CultureInfo.InvariantCulture) : $"If({rowShown}, {tallest}, 0)")}";
+        }
+        var props = new List<(string, string)> { ("DataField", "\"\""), ("DisplayName", Str(box.Title)), ("Width", $"Parent.Width / 12 * {box.Span}") };
+        if (required.Count > 0)
+        {
+            props.Add(("Required", "true"));
+            props.Add(("Update", $"If({string.Join(" || ", required)}, Blank(), \"ok\")"));
+            kids.Add(new Y($"err_{n}", Label, Props: new() { ("Text", "Parent.Error"), ("Visible", "Parent.DisplayMode = DisplayMode.Edit"), ("X", "20"), ("Y", y), ("Width", "Parent.Width - 40"), ("Height", "24"), ("Color", "RGBA(168, 0, 0, 1)"), ("Size", "11") }));
+            y += " + 26";
+        }
+        props.Add(("Height", $"{y} + 8"));
+        if (And(outer, Visible(box)) is { } vis) props.Add(("Visible", vis));
+        props.AddRange(new[] { ("DisplayMode", "Parent.DisplayMode"), ("BorderColor", "RGBA(200, 200, 200, 1)"), ("BorderThickness", "1") });
+        return new Y($"dc_{n}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: props, Children: kids);
+    }
+
     /// <summary>A group's title bar (Nintex's grey bar with its chevron): pressing it folds the group (varShut_…) or opens it.</summary>
     Y GroupBar(NxControl c, string? outer, string? open)
     {
         var n = names[c];
+        groupBars.Add($"dc_{n}");
         var props = new List<(string, string)> { ("DataField", "\"\""), ("DisplayName", Str(c.Title)), ("Width", $"Parent.Width / 12 * {c.Span}"), ("Height", "56") };
         if (And(outer, Visible(c)) is { } vis) props.Add(("Visible", vis));
         var toggle = open is null ? null : $"Set(varShut_{n}, {open})";
         var bar = new List<(string, string)>
         {
             ("Text", Str(c.Title)), ("X", "20"), ("Y", "8"), ("Width", "Parent.Width - 40"), ("Height", "42"), ("Size", "13"), ("FontWeight", "FontWeight.Semibold"),
-            ("Fill", "RGBA(237, 235, 233, 1)"), ("BorderColor", "RGBA(200, 200, 200, 1)"), ("BorderThickness", "1"), ("PaddingLeft", open is null ? "14" : "44"), ("Color", "RGBA(50, 50, 50, 1)"),
+            ("Fill", form.ThemeHeader ?? "RGBA(237, 235, 233, 1)"), ("BorderColor", "RGBA(200, 200, 200, 1)"), ("BorderThickness", "1"), ("PaddingLeft", open is null ? "14" : "44"), ("Color", "RGBA(50, 50, 50, 1)"),
         };
         // (Pressed by its chevron: Studio's accessibility check has a label never pressed.)
         var kids = new List<Y> { new($"hdr_{n}", Label, Props: bar) };
         if (toggle is not null)
             kids.Add(new Y($"chev_{n}", Icon, Props: new() { ("Icon", $"If({open}, Icon.ChevronDown, Icon.ChevronRight)"), ("OnSelect", toggle), ("X", "32"), ("Y", "19"), ("Width", "20"), ("Height", "20"), ("Color", "RGBA(50, 50, 50, 1)") }));
         return new Y($"dc_{n}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: props, Children: kids);
+    }
+
+    /// <summary>A Nintex form's buttons as Nintex lays them out and colours them.</summary>
+    bool NintexButtons => form.Made.Contains("Nintex", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Nintex's outlined button (Previous, Cancel): white, a dark border and text.</summary>
+    static IEnumerable<(string, string)> Outlined() => new[]
+    {
+        ("Fill", "RGBA(255, 255, 255, 1)"), ("Color", "RGBA(50, 50, 50, 1)"), ("BorderColor", "RGBA(50, 50, 50, 1)"), ("BorderThickness", "1"),
+        ("HoverFill", "RGBA(243, 242, 241, 1)"), ("HoverColor", "RGBA(50, 50, 50, 1)"), ("PressedFill", "RGBA(225, 223, 221, 1)"),
+        ("RadiusTopLeft", "3"), ("RadiusTopRight", "3"), ("RadiusBottomLeft", "3"), ("RadiusBottomRight", "3"),
+    };
+
+    /// <summary>Nintex's filled button (Next, Submit): the form's colour, white text.</summary>
+    IEnumerable<(string, string)> Filled() => new[]
+    {
+        ("Fill", TitleFill), ("Color", "RGBA(255, 255, 255, 1)"), ("BorderThickness", "0"), ("HoverFill", $"ColorFade({TitleFill}, -15%)"), ("HoverColor", "RGBA(255, 255, 255, 1)"),
+        ("PressedFill", $"ColorFade({TitleFill}, -25%)"), ("RadiusTopLeft", "3"), ("RadiusTopRight", "3"), ("RadiusBottomLeft", "3"), ("RadiusBottomRight", "3"),
+    };
+
+    /// <summary>
+    /// A Nintex form's footer as Nintex has it: Previous and Cancel (outlined) on the left, Next or Submit (the form's colour)
+    /// on the right, with Nintex's texts (fix174: Back, Next and Cancel were on the right, all filled).
+    /// </summary>
+    List<Y> NintexFooter(List<Y> items, string submit, int cw, int sw)
+    {
+        var prev = form.PreviousText ?? "Previous";
+        var next = form.NextText ?? "Next";
+        var pw = int.Parse(ButtonWidth(prev), CultureInfo.InvariantCulture);
+        var nw = int.Parse(ButtonWidth(next), CultureInfo.InvariantCulture);
+        var right = Math.Max(sw, nw);
+        var submitProps = new List<(string, string)> { ("Text", Str(form.SubmitText)), ("OnSelect", submit), ("X", $"Parent.Width - {20 + right}"), ("Y", "Parent.Height - 60"), ("Width", right.ToString(CultureInfo.InvariantCulture)), ("Height", "40") };
+        submitProps.AddRange(Filled());
+        if (Paged) submitProps.Add(("Visible", $"{PageNow} = {form.Pages.Count}"));
+        if (Browse) submitProps.Add(("DisplayMode", "If(frmMain.Mode = FormMode.View, DisplayMode.Disabled, DisplayMode.Edit)"));
+        items.Add(new("btnSubmit", Button, Props: submitProps));
+        if (Browse)
+            items.Add(new("btnEdit", Button, Props: new List<(string, string)> { ("Text", "\"Edit\""), ("OnSelect", "EditForm(frmMain)"), ("Visible", "frmMain.Mode = FormMode.View"),
+                ("X", $"Parent.Width - {20 + right + 16 + 110}"), ("Y", "Parent.Height - 60"), ("Width", "110"), ("Height", "40") }.Concat(Filled()).ToList()));
+        items.Add(new("btnCancel", Button, Props: new List<(string, string)> { ("Text", Str(form.CancelText)), ("OnSelect", "ResetForm(frmMain); " + (Paged ? "Set(varPage, 1); " : "") + "Back()"),
+            ("X", Paged ? $"If({PageNow} > 1, {20 + pw + 16}, 20)" : "20"), ("Y", "Parent.Height - 60"), ("Width", cw.ToString(CultureInfo.InvariantCulture)), ("Height", "40") }.Concat(Outlined()).ToList()));
+        if (Paged)
+        {
+            items.Add(new("btnBack", Button, Props: new List<(string, string)> { ("Text", Str(prev)), ("OnSelect", $"Set(varPage, {PageNow} - 1)"), ("Visible", $"{PageNow} > 1"),
+                ("X", "20"), ("Y", "Parent.Height - 60"), ("Width", pw.ToString(CultureInfo.InvariantCulture)), ("Height", "40") }.Concat(Outlined()).ToList()));
+            items.Add(new("btnNext", Button, Props: new List<(string, string)> { ("Text", Str(next)), ("OnSelect", $"Set(varPage, {PageNow} + 1)"), ("Visible", $"{PageNow} < {form.Pages.Count}"),
+                ("X", $"Parent.Width - {20 + right}"), ("Y", "Parent.Height - 60"), ("Width", right.ToString(CultureInfo.InvariantCulture)), ("Height", "40") }.Concat(Filled()).ToList()));
+        }
+        return items;
     }
 
     /// <summary>A list form's fields inside a group take their share of the group's width (a field of half a half-width group: a quarter).</summary>
@@ -41815,12 +42035,20 @@ public sealed partial class PowerAppsYaml
             }, Children: inner) { Height = h });
         }
         var buttons = new List<Y>();
-        if (Paged) buttons.Add(new("btnBack", Button, Props: new() { ("Text", "\"Back\""), ("OnSelect", $"Set(varPage, {PageNow} - 1)"), ("Visible", $"{PageNow} > 1"), ("Width", "120"), ("Height", "40") }));
-        if (Paged) buttons.Add(new("btnNext", Button, Props: new() { ("Text", "\"Next\""), ("OnSelect", $"Set(varPage, {PageNow} + 1)"), ("Visible", $"{PageNow} < {form.Pages.Count}"), ("Width", "120"), ("Height", "40") }));
+        // A Nintex form: Previous and Cancel outlined first, then Next or Submit in the form's colour, Nintex's texts (fix174).
+        var nx = NintexButtons;
+        IEnumerable<(string, string)> Style(bool primary) => !nx ? Array.Empty<(string, string)>() : primary ? Filled() : Outlined();
+        var prevText = nx ? form.PreviousText ?? "Previous" : "Back";
+        var nextText = nx ? form.NextText ?? "Next" : "Next";
+        var cancel = new Y("btnCancel", Button, Props: new List<(string, string)> { ("Text", Str(form.CancelText)), ("OnSelect", ResetAll() + "; Back()"), ("Width", ButtonWidth(form.CancelText)), ("Height", "40") }.Concat(Style(false)).ToList());
+        if (nx) buttons.Add(cancel);
+        if (Paged) buttons.Add(new("btnBack", Button, Props: new List<(string, string)> { ("Text", Str(prevText)), ("OnSelect", $"Set(varPage, {PageNow} - 1)"), ("Visible", $"{PageNow} > 1"), ("Width", ButtonWidth(prevText)), ("Height", "40") }.Concat(Style(false)).ToList()));
+        if (Paged) buttons.Add(new("btnNext", Button, Props: new List<(string, string)> { ("Text", Str(nextText)), ("OnSelect", $"Set(varPage, {PageNow} + 1)"), ("Visible", $"{PageNow} < {form.Pages.Count}"), ("Width", ButtonWidth(nextText)), ("Height", "40") }.Concat(Style(true)).ToList()));
         var submit = new List<(string, string)> { ("Text", Str(form.SubmitText)), ("OnSelect", SubmitFormula()), ("Width", ButtonWidth(form.SubmitText)), ("Height", "40") };
+        submit.AddRange(Style(true));
         if (Paged) submit.Add(("Visible", $"{PageNow} = {form.Pages.Count}"));
         buttons.Add(new("btnSubmit", Button, Props: submit));
-        buttons.Add(new("btnCancel", Button, Props: new() { ("Text", Str(form.CancelText)), ("OnSelect", ResetAll() + "; Back()"), ("Width", ButtonWidth(form.CancelText)), ("Height", "40") }));
+        if (!nx) buttons.Add(cancel);
         rows.Add(new Y("cntButtons", Container, Variant: "AutoLayout", Props: new() { ("LayoutDirection", "LayoutDirection.Horizontal"), ("LayoutJustifyContent", "LayoutJustifyContent.End"), ("LayoutGap", "16"), ("Height", "70"), ("PaddingRight", "20"), ("PaddingTop", "15") }, Children: buttons));
         var root = new Y("cntForm", Container, Variant: "AutoLayout", Props: new()
         {
@@ -41881,7 +42109,8 @@ public sealed partial class PowerAppsYaml
         p.AddRange(new[] { ("Height", "60"), ("Size", "20"), ("FontWeight", "FontWeight.Semibold"), ("Color", "RGBA(255, 255, 255, 1)"), ("Fill", TitleFill), ("PaddingLeft", "20") });
         return p;
     }
-    internal const string TitleFill = "RGBA(116, 39, 116, 1)";
+    /// <summary>The app's colour: the Nintex form's theme colour when its export has one (fix174), else the tool's purple.</summary>
+    internal string TitleFill => form.ThemePrimary ?? "RGBA(116, 39, 116, 1)";
 
     /// <summary>
     /// What Studio needs to lay the containers out as written: in a vertical container each child takes the full width
@@ -42536,7 +42765,8 @@ public sealed partial class PowerAppsYaml
             return ("ClassicTextualEdit", new($"inp_{n}", TextInput, Props: new() { ("Default", dflt), ("Height", "40") }), $"inp_{n}.Text", 110);
         }
         // Conversion rules (a kind's other control).
-        if (c.Kind == NxControlKind.YesNo && Pick("YesNo", "toggle") == "checkbox")
+        // (Nintex's yes/no is a checkbox with its label beside it, unless it's shown as a switch: fix174.)
+        if (c.Kind == NxControlKind.YesNo && (Pick("YesNo", "toggle") == "checkbox" || form.Made.Contains("Nintex", StringComparison.OrdinalIgnoreCase) && !c.Switch))
             return ("ClassicCheckBoxEdit", new($"inp_{n}", CheckBox, Props: new() { ("Default", dflt), ("Text", Str(c.Title)), ("Height", "40") }), $"inp_{n}.Value", 110);
         if (c.Kind == NxControlKind.MultiLine && Pick("MultiLine", "text") == "rich")
             return ("ClassicRichTextEditorEdit", new($"inp_{n}", RichText, Props: new() { ("Default", dflt), ("Height", "160") }), $"inp_{n}.HtmlText", 230);
