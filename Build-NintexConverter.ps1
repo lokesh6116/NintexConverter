@@ -844,6 +844,8 @@ Start it:
   - Double-click "Start Nintex Converter.cmd", or
   - Double-click "Create shortcuts.cmd" once: it adds Nintex Converter (with its icon) to the Start menu and the
     desktop. Start it from there, and pin it to the taskbar (right-click > Pin to taskbar).
+  - Each time it starts, Nintex Converter keeps its Start menu shortcut up to date (with its icon and taskbar identity),
+    so its taskbar button shows its icon. If the button showed a blank page before, start it once more.
   - You can also pin the open window: right-click its taskbar button > Pin to taskbar. It starts Nintex Converter
     again (not a bare "dotnet").
   The app opens in its own window; the console window hides itself.
@@ -1251,10 +1253,12 @@ public sealed class Converter
             catch (FormatException) { throw new BadRequest($"{f.FileName}: fileContent isn't base64."); }
             NxPackages.Add(inv, string.IsNullOrWhiteSpace(f.FileName) ? "export" : f.FileName, bytes);
         }
-        // A SharePoint workflow or list form whose export doesn't name its list: the one the request gives. (Not Automation
-        // Cloud: its start forms have no list, they start their workflow.)
+        // A SharePoint workflow or list form whose export doesn't name its list: the one the request gives. A form read as
+        // Automation Cloud's (its JSON names no list) gets it too, unless it's a start form (it starts a workflow): a list's
+        // form made in the new responsive designer was converted as a start form, bound to nothing, the list given ignored.
         if (target?.ListName is { Length: > 0 } list)
-            foreach (var i in inv.Items.Where(i => string.IsNullOrEmpty(i.List) && !i.Made.Contains("Automation Cloud", StringComparison.OrdinalIgnoreCase))) i.List = list;
+            foreach (var i in inv.Items.Where(i => string.IsNullOrEmpty(i.List)
+                         && (!i.Made.Contains("Automation Cloud", StringComparison.OrdinalIgnoreCase) || i.Kind == NxKind.Form && string.IsNullOrEmpty(i.Starts)))) i.List = list;
         return inv;
     }
 
@@ -2936,6 +2940,9 @@ static class WindowHost
 
         // Its own taskbar identity (not "dotnet"), so it groups and pins as Nintex Converter.
         Taskbar.SetProcessId();
+        // Windows finds the icon of the app's taskbar identity on a Start menu shortcut with the same identity: without one
+        // the taskbar showed a blank page for the running app (fix172).
+        Taskbar.EnsureStartShortcut();
         var app = new System.Windows.Application { ShutdownMode = System.Windows.ShutdownMode.OnMainWindowClose };
         var web = new WebView2();
         // Fit the screen's usable area (above the taskbar), so the top is never cut off on smaller or scaled screens.
@@ -2960,7 +2967,12 @@ static class WindowHost
         }
         catch { }
         // Pinning the window to the taskbar starts Nintex Converter again (not a bare dotnet.exe).
-        win.SourceInitialized += (_, _) => Taskbar.SetRelaunch(new System.Windows.Interop.WindowInteropHelper(win).Handle);
+        win.SourceInitialized += (_, _) =>
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(win).Handle;
+            Taskbar.SetRelaunch(hwnd);
+            Taskbar.SetWindowIcons(hwnd);
+        };
 
         pp.BringToFront = () => app.Dispatcher.BeginInvoke(() =>
         {
@@ -3032,20 +3044,40 @@ static class WindowHost
 
         public static void SetProcessId() { try { SetCurrentProcessExplicitAppUserModelID(AppId); } catch { } }
 
-        /// <summary>What the taskbar runs for a pinned window: this .exe, or dotnet.exe with this app's .dll.</summary>
+        /// <summary>How the app is started again (pinned, from the Start menu): this .exe, or dotnet.exe with this app's .dll
+        /// (through "conhost --headless", so no console window or Terminal tab appears), and its icon file.</summary>
+        static (string Target, string Args, string IconFile, int IconIndex, string Folder) Launch()
+        {
+            var exe = System.Environment.ProcessPath ?? "";
+            var dll = typeof(WindowHost).Assembly.Location;
+            var viaDotnet = Path.GetFileNameWithoutExtension(exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase);
+            var conhost = Path.Combine(System.Environment.SystemDirectory, "conhost.exe");
+            var folder = viaDotnet && dll.Length > 0 ? Path.GetDirectoryName(dll)! : AppContext.BaseDirectory;
+            var ico = Path.Combine(folder, "app.ico");
+            if (!File.Exists(ico))
+            {
+                // A single .exe: the icon written beside the app's data, from inside the app.
+                try
+                {
+                    ico = Path.Combine(Store.Folder, "app.ico");
+                    using var res = typeof(WindowHost).Assembly.GetManifestResourceStream("app.ico");
+                    if (res is not null && !File.Exists(ico)) { Directory.CreateDirectory(Store.Folder); using var f = File.Create(ico); res.CopyTo(f); }
+                }
+                catch { }
+            }
+            var hasIco = File.Exists(ico);
+            if (!viaDotnet) return (exe, "", hasIco ? ico : exe, 0, folder);
+            return File.Exists(conhost) ? (conhost, $"--headless \"{exe}\" \"{dll}\"", hasIco ? ico : exe, 0, folder) : (exe, $"\"{dll}\"", hasIco ? ico : exe, 0, folder);
+        }
+
+        /// <summary>What the taskbar runs for a pinned window, and its icon.</summary>
         public static void SetRelaunch(IntPtr hwnd)
         {
             try
             {
-                var exe = System.Environment.ProcessPath ?? "";
-                var dll = typeof(WindowHost).Assembly.Location;
-                var viaDotnet = Path.GetFileNameWithoutExtension(exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase);
-                // Through dotnet.exe: start it with "conhost --headless" so no console window or Terminal tab appears.
-                var conhost = Path.Combine(System.Environment.SystemDirectory, "conhost.exe");
-                var command = !viaDotnet ? $"\"{exe}\""
-                    : File.Exists(conhost) ? $"\"{conhost}\" --headless \"{exe}\" \"{dll}\"" : $"\"{exe}\" \"{dll}\"";
-                var folder = viaDotnet ? Path.GetDirectoryName(dll)! : AppContext.BaseDirectory;
-                var icon = File.Exists(Path.Combine(folder, "app.ico")) ? Path.Combine(folder, "app.ico") + ",0" : exe + ",0";
+                var l = Launch();
+                var command = $"\"{l.Target}\"" + (l.Args.Length > 0 ? " " + l.Args : "");
+                var icon = $"{l.IconFile},{l.IconIndex}";
                 var iid = typeof(IPropertyStore).GUID;
                 if (SHGetPropertyStoreForWindow(hwnd, ref iid, out var store) != 0 || store is null) return;
                 void Set(uint pid, string value)
@@ -3060,6 +3092,86 @@ static class WindowHost
                 Set(3, icon);             // RelaunchIconResource
                 store.Commit();
                 System.Runtime.InteropServices.Marshal.ReleaseComObject(store);
+            }
+            catch { }
+        }
+
+        // ---- The Start menu shortcut carrying the app's identity and icon (what the taskbar reads), and the window's icons.
+
+        [System.Runtime.InteropServices.ComImport, System.Runtime.InteropServices.Guid("00021401-0000-0000-C000-000000000046")]
+        class ShellLink { }
+
+        [System.Runtime.InteropServices.ComImport, System.Runtime.InteropServices.Guid("000214F9-0000-0000-C000-000000000046"),
+         System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellLinkW
+        {
+            void GetPath([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder file, int cch, IntPtr findData, uint flags);
+            void GetIDList(out IntPtr pidl);
+            void SetIDList(IntPtr pidl);
+            void GetDescription([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder name, int cch);
+            void SetDescription([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string name);
+            void GetWorkingDirectory([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder dir, int cch);
+            void SetWorkingDirectory([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string dir);
+            void GetArguments([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder args, int cch);
+            void SetArguments([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string args);
+            void GetHotkey(out short hotkey);
+            void SetHotkey(short hotkey);
+            void GetShowCmd(out int showCmd);
+            void SetShowCmd(int showCmd);
+            void GetIconLocation([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder path, int cch, out int index);
+            void SetIconLocation([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string path, int index);
+            void SetRelativePath([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string rel, uint reserved);
+            void Resolve(IntPtr hwnd, uint flags);
+            void SetPath([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string file);
+        }
+
+        /// <summary>
+        /// "Nintex Converter" in the Start menu (Programs), started the way this copy was, with the app's icon and its taskbar
+        /// identity (System.AppUserModel.ID). Windows takes the icon of a running app's identity from such a shortcut; the one
+        /// "Create shortcuts.cmd" made has no identity, so the taskbar showed a blank page. Written again when the app moves.
+        /// </summary>
+        public static void EnsureStartShortcut()
+        {
+            try
+            {
+                var l = Launch();
+                var lnk = Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.Programs), Brand.Name + ".lnk");
+                var link = (IShellLinkW)new ShellLink();
+                link.SetPath(l.Target);
+                link.SetArguments(l.Args);
+                link.SetWorkingDirectory(l.Folder);
+                link.SetIconLocation(l.IconFile, l.IconIndex);
+                link.SetDescription(Brand.Name);
+                link.SetShowCmd(7);   // minimised: the console host never shows
+                var store = (IPropertyStore)link;
+                var k = new PropertyKey(Fmt, 5);   // System.AppUserModel.ID
+                var v = new PropVariant { Vt = 31, Ptr = System.Runtime.InteropServices.Marshal.StringToCoTaskMemUni(AppId) };
+                try { store.SetValue(ref k, ref v); store.Commit(); } finally { System.Runtime.InteropServices.Marshal.FreeCoTaskMem(v.Ptr); }
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(lnk, true);
+                System.Runtime.InteropServices.Marshal.ReleaseComObject(link);
+            }
+            catch { }
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern IntPtr LoadImage(IntPtr hinst, string name, uint type, int cx, int cy, uint load);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern int GetSystemMetrics(int index);
+
+        /// <summary>The window's big and small icons from the icon file at the sizes Windows asks for (the taskbar uses the big one).</summary>
+        public static void SetWindowIcons(IntPtr hwnd)
+        {
+            try
+            {
+                var l = Launch();
+                if (!l.IconFile.EndsWith(".ico", StringComparison.OrdinalIgnoreCase)) return;
+                const uint IMAGE_ICON = 1, LR_LOADFROMFILE = 0x10, WM_SETICON = 0x80;
+                var big = LoadImage(IntPtr.Zero, l.IconFile, IMAGE_ICON, Math.Max(32, GetSystemMetrics(11) * 3 / 2), Math.Max(32, GetSystemMetrics(12) * 3 / 2), LR_LOADFROMFILE);
+                var small = LoadImage(IntPtr.Zero, l.IconFile, IMAGE_ICON, GetSystemMetrics(49), GetSystemMetrics(50), LR_LOADFROMFILE);
+                if (big != IntPtr.Zero) SendMessage(hwnd, WM_SETICON, (IntPtr)1, big);
+                if (small != IntPtr.Zero) SendMessage(hwnd, WM_SETICON, IntPtr.Zero, small);
             }
             catch { }
         }
@@ -35918,6 +36030,8 @@ public sealed class NxConvertOptions
     public Func<string, string?> Person { get; set; } = _ => null;
     /// <summary>The site a workflow works with when it names none (an on-premises export converted on its own).</summary>
     public string? DefaultSite { get; set; }
+    /// <summary>A list's title by its site and ID (GUID): for a form whose export names its list only by ID; null: not known.</summary>
+    public Func<string, string, string?> ListTitle { get; set; } = (_, _) => null;
     /// <summary>A list's ID (its GUID) by its site and title, as SharePoint has it; null: not known (the app names the list by its title).</summary>
     public Func<string, string, string?> ListId { get; set; } = (_, _) => null;
     /// <summary>The apps' SharePoint data sources bound to the solution's environment variables (the site's and each list's), as in a solution.</summary>
@@ -36098,6 +36212,13 @@ public static class NxConverter
         var form = text.StartsWith('{') ? NacFormReader.Read(text, item.From) : ClassicFormReader.Read(text, item.From, item.List, item.SiteUrl);
         form.List ??= item.List;
         form.SiteUrl ??= item.SiteUrl;
+        // A list's form whose export names the list only by its ID: its title from the site, else said (it's converted as a
+        // start form, controls bound to nothing, until the list is named) (fix167).
+        if (form.List is null && form.ListId is { } lid && o is not null
+            && (form.SiteUrl is { } su0 ? o.SiteFor(su0) ?? su0 : o.DefaultSite) is { Length: > 0 } st && o.ListTitle(st, lid) is { Length: > 0 } lt)
+            form.List = lt;
+        if (form.List is null && form.ListId is { } lid2 && !form.Notes.Any(n => n.Contains(lid2, StringComparison.OrdinalIgnoreCase)))
+            form.Notes.Add($"It's the form of a SharePoint list that its export names only by its ID ({lid2}), so it was converted as a start form (its controls bound to nothing): name the list for it (Smart Tool: Forms › List; Nintex Converter: the target list) and convert again, for an Edit form bound to the list.");
         return form;
     }
 
@@ -36594,10 +36715,22 @@ public static class NacFormReader
         form.Pages = pages.Where(p => p.Rows.Count > 0).ToList();
         if (form.Pages.Count == 0) form.Pages.Add(new NxPage { Name = "page_default", Title = form.Name });
         // Bound to a SharePoint list: its controls fill the list's columns (SharePoint internal names), and the form names its list.
-        form.List = Str(root["listName"]) ?? Str(root["settings"]?["ListTitle"]) ?? Str(root["sharePointList"]?["title"]);
-        form.SiteUrl = Str(root["siteUrl"]) ?? Str(root["settings"]?["SiteUrl"]) ?? Str(root["sharePointList"]?["siteUrl"]);
+        // (The list named in more ways than one: by its title or name, under settings, sharePointList, list or dataSource, or
+        // only by its ID; a list's form named none of these became a start form, controls not bound to anything, fix167.)
+        static JsonNode? At(JsonNode? n, string k) => (n as JsonObject)?[k];
+        var lists = new[] { At(root, "sharePointList"), At(root, "list"), At(root, "dataSource"), At(root, "listSettings") };
+        var holders = new[] { root, At(root, "settings"), At(root, "context") }.Concat(lists).ToArray();
+        string? First(IEnumerable<JsonNode?> where, params string[] keys) => where.SelectMany(h => keys.Select(k => Str(At(h, k)))).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+        static bool IsId(string? v) => v is not null && Guid.TryParse(v.Trim('{', '}'), out _);
+        // A title or name: the form's own keys for its list anywhere; a plain "title"/"name" only on an object that is the list.
+        form.List = First(holders, "listName", "ListName", "listTitle", "ListTitle") ?? First(lists, "title", "name", "displayName");
+        if (form.List is null && Str(At(root, "list")) is { Length: > 0 } plain && !IsId(plain)) form.List = plain;
+        if (form.List is not null && IsId(form.List)) { form.ListId = form.List.Trim('{', '}'); form.List = null; }
+        if (form.List is null && form.ListId is null && (First(holders, "listId", "ListId", "listID") ?? First(lists, "id")) is { } lid && IsId(lid)) form.ListId = lid.Trim('{', '}');
+        if (form.List is null && form.ListId is null && Str(At(root, "list")) is { } plainId && IsId(plainId)) form.ListId = plainId.Trim('{', '}');
+        form.SiteUrl = First(holders, "siteUrl", "SiteUrl", "webUrl", "WebUrl");
         // A list's form made in Nintex Forms for SharePoint (the SPFx app, built on Automation Cloud).
-        if (form.List is not null) form.Made = "Nintex Forms for SharePoint (SPFx)";
+        if (form.List is not null || form.ListId is not null) form.Made = "Nintex Forms for SharePoint (SPFx)";
         form.Workflow = Str(root["workflowId"]) ?? Str(root["settings"]?["WorkflowId"]);
         Rules(root, form, byId);
         // A repeating section's own rules (on its row's fields), after every control is known (they may read the form's).
@@ -36710,6 +36843,8 @@ public static class NacFormReader
                 {
                     // Its rows are in templateForm, or (newer exports) only in templateFormJson, the same form as text.
                     var template = Template(p);
+                    foreach (var k in new[] { "minRows", "minimumRows", "minRowCount", "minItems" })
+                        if (p[k] is JsonValue mr && (mr.TryGetValue<int>(out var mi) || int.TryParse(Str(mr), out mi)) && mi > 0) { ctl.MinRows = Math.Min(mi, 20); break; }
                     foreach (var r in Arr(template?["rows"]).OfType<JsonObject>()) { var inner = Row(r, form, byId); if (inner.Count > 0) ctl.Rows.Add(inner); }
                     if (template?["ruleGroups"] is JsonArray) templates.Add(template);
                     break;
@@ -38425,6 +38560,8 @@ public sealed class NxControl
     public bool Buttons { get; set; }
     public string? Help { get; set; }
     public int? MaxLength { get; set; }
+    /// <summary>A repeating section's minimum rows (its bin hides at that many; fix172).</summary>
+    public int MinRows { get; set; }
     public string? LookupSite { get; set; }
     public string? LookupList { get; set; }
     public string? LookupColumn { get; set; }
@@ -38495,6 +38632,8 @@ public sealed class NxForm
     public string Name { get; set; } = "";
     public string Made { get; set; } = "";
     public string? SiteUrl { get; set; }
+    /// <summary>The SharePoint list's ID (GUID) where the export names the list only by it; its title is then looked up (fix167).</summary>
+    public string? ListId { get; set; }
     /// <summary>The SharePoint list it's the form of (null: a Nintex Automation Cloud start form, which starts a workflow).</summary>
     public string? List { get; set; }
     public string? ContentType { get; set; }
@@ -40010,6 +40149,7 @@ public sealed partial class PowerAppsYaml
             foreach (var c in y.Children) Walk(c);
         }
         foreach (var y in screen) Walk(y);
+        foreach (var y in _msappBrowse ?? Array.Empty<Y>()) Walk(y);
         if (missing is not null) return (null, $"its {missing} control has no template for an .msapp yet");
         if (ListForm && form.Dataverse is null && string.IsNullOrWhiteSpace(form.SiteUrl)) return (null, "its list has no SharePoint site: set the site on Source and destination (SharePoint site when a form names none), or give its site on Find and pick");
 
@@ -40033,9 +40173,19 @@ public sealed partial class PowerAppsYaml
         if (onVisible.Length > 0) Fx(sb, 1, "OnVisible", onVisible);
         foreach (var y in screen) { sb.Append('\n'); FxControl(sb, y, 1); }
         files["Src/FormScreen.fx.yaml"] = sb.ToString();
+        // The list's items, the screen the app opens on (fix170).
+        if (_msappBrowse is { } browse)
+        {
+            var bsb = new StringBuilder("\"BrowseScreen As screen\":\n");
+            Fx(bsb, 1, "Fill", "RGBA(255, 255, 255, 1)");
+            if (_msappBrowseOnVisible.Length > 0) Fx(bsb, 1, "OnVisible", _msappBrowseOnVisible);
+            foreach (var y in browse) { bsb.Append('\n'); FxControl(bsb, y, 1); }
+            files["Src/BrowseScreen.fx.yaml"] = bsb.ToString();
+        }
         var app = new StringBuilder("App As appinfo:\n");
         Fx(app, 1, "BackEnabled", "false");
         if (onStart.Length > 0) Fx(app, 1, "OnStart", onStart);
+        if (_msappBrowse is not null) Fx(app, 1, "StartScreen", LinkStart);
         Fx(app, 1, "Theme", "PowerAppsTheme");
         app.Append("\n    Host As hostControl.DefaultHostControlVariant:\n");
         foreach (var p in new[] { "OnCancel", "OnEdit", "OnNew", "OnSave", "OnView" }) Fx(app, 2, p, "false");
@@ -40176,7 +40326,7 @@ public sealed partial class PowerAppsYaml
         props["AppDescription"] = $"Converted from the Nintex form {form.Name}";
         var publish = manifest["PublishInfo"]!.AsObject();
         publish["AppName"] = form.Name;
-        manifest["ScreenOrder"] = new JsonArray("FormScreen");
+        manifest["ScreenOrder"] = _msappBrowse is null ? new JsonArray("FormScreen") : new JsonArray("BrowseScreen", "FormScreen");
         files["CanvasManifest.json"] = manifest.ToJsonString(Indented);
         // The same screen in Studio's own source format, which an .msapp of this version carries beside its controls (Studio writes it again when it saves).
         // Studio opens an app of this version from these files, and shows only the screens _EditorState lists: without it the app opens with no screens.
@@ -40185,9 +40335,11 @@ public sealed partial class PowerAppsYaml
         var appSrc = new StringBuilder("App:\n  Properties:\n");
         PaProperty(appSrc, "BackEnabled", "false");
         if (onStart.Length > 0) PaProperty(appSrc, "OnStart", onStart);
+        if (_msappBrowse is not null) PaProperty(appSrc, "StartScreen", LinkStart);
         PaProperty(appSrc, "Theme", "PowerAppsTheme");
         files["Other/Src/App.pa.yaml"] = SrcHeader + appSrc;
-        files["Other/Src/_EditorState.pa.yaml"] = SrcHeader + "EditorState:\n  ScreensOrder:\n    - FormScreen\n";
+        if (_msappBrowse is not null && output.Files.GetValueOrDefault("Src/BrowseScreen.pa.yaml") is { } browseYaml) files["Other/Src/BrowseScreen.pa.yaml"] = SrcHeader + Versioned(browseYaml, lib);
+        files["Other/Src/_EditorState.pa.yaml"] = SrcHeader + "EditorState:\n  ScreensOrder:\n" + (_msappBrowse is null ? "" : "    - BrowseScreen\n") + "    - FormScreen\n";
         return (files, null);
     }
 
@@ -40647,9 +40799,10 @@ public sealed partial class PowerAppsYaml
     readonly Dictionary<NxControl, string> names = new(ReferenceEqualityComparer.Instance);
     /// <summary>A repeating section's controls: the section they're in (their values are a row's fields).</summary>
     readonly Dictionary<NxControl, NxControl> rowOf = new(ReferenceEqualityComparer.Instance);
-    readonly HashSet<string> taken = new(StringComparer.OrdinalIgnoreCase) { "App", "FormScreen", "frmMain", "dc_Title", "dc_PrimaryNameKept", "btnSubmit", "btnCancel", "btnBack", "btnNext", "lblTitle", "lblPage", "cntForm", "cntButtons", "rectFooter", "rectFooterLine" };
+    readonly HashSet<string> taken = new(StringComparer.OrdinalIgnoreCase) { "App", "FormScreen", "frmMain", "dc_Title", "dc_PrimaryNameKept", "btnSubmit", "btnCancel", "btnBack", "btnNext", "lblTitle", "lblPage", "cntSteps", "cntForm", "BrowseScreen", "btnEdit", "lblBrowseTitle", "btnBrowseNew", "txtBrowseSearch", "galItems", "lblItemTitle", "lblItemWhen", "icoItemEdit", "icoItemOpen", "lnItem", "cntButtons", "rectFooter", "rectFooterLine" };
     readonly NxAppOutput output = new();
     IReadOnlyList<Y>? _msappScreen; string _msappOnVisible = "", _msappOnStart = "";
+    IReadOnlyList<Y>? _msappBrowse; string _msappBrowseOnVisible = "";
     bool ListForm => form.List is not null;
     HashSet<NxControl>? _asText;
     /// <summary>A list form's people and lookup fields kept in text columns (past SharePoint Online's 12 lookup-type columns: <see cref="NxListScript.TextBacked"/>).</summary>
@@ -40701,6 +40854,8 @@ public sealed partial class PowerAppsYaml
     {
         output.Name = form.Name;
         if (form.NotReadable is { } why) { output.Status = "none"; output.Notes.Add(why); return output; }
+        // The steps across the top of a form of several pages keep their own names (StepBar).
+        for (var k = 1; k <= form.Pages.Count; k++) { taken.Add($"step{k}"); taken.Add($"stepNo{k}"); taken.Add($"stepTitle{k}"); }
         foreach (var c in form.Controls()) names[c] = Unique(c);
         // A control's own repeating section: the innermost one it's in (a section inside another is its own collection).
         foreach (var rep in form.Controls().Where(c => c.Kind == NxControlKind.Repeating))
@@ -40723,6 +40878,7 @@ public sealed partial class PowerAppsYaml
         if (!ListForm) onVisible.Add("Set(varSubmitted, false)");
         if (!ListForm) onVisible.AddRange(Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))).Select(r => $"ClearCollect({Col(r)}, {Record(r)})"));
         if (ListForm) onVisible.AddRange(Repeats().Select(LoadRows));
+        if (ListForm) StudioNames(screen, onVisible);
         var body = new StringBuilder();
         foreach (var y in screen) Render(body, y, 6);
         // Rules on a person's groups (isMemberOfGroup): varMyGroups names them, ";Management;Approvers;". Power Apps can't read a
@@ -40751,6 +40907,17 @@ public sealed partial class PowerAppsYaml
             _msappYaml = head + "    Children:\n" + body2;
         }
 
+        // The list's items first (Microsoft's guide: BrowseScreen, then FormScreen), its own file to paste.
+        if (Browse)
+        {
+            var (bc, bv) = BrowseScreen();
+            var bsb = new StringBuilder("Screens:\n  BrowseScreen:\n    Properties:\n      Fill: =RGBA(255, 255, 255, 1)\n");
+            if (bv.Length > 0) Formula(bsb, 6, "OnVisible", bv);
+            bsb.Append("    Children:\n");
+            foreach (var y in bc) Render(bsb, y, 6);
+            output.Files["Src/BrowseScreen.pa.yaml"] = bsb.ToString();
+            _msappBrowse = bc; _msappBrowseOnVisible = bv;
+        }
         var start = new List<string>();
         if (Paged) start.Add("Set(varPage, 1)");
         if (!ListForm) start.Add("Set(varSubmitted, false)");
@@ -40758,6 +40925,7 @@ public sealed partial class PowerAppsYaml
         if (!ListForm) start.AddRange(Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))).Select(r => $"ClearCollect({Col(r)}, {Record(r)})"));
         var app = new StringBuilder("App:\n  Properties:\n    Theme: =PowerAppsTheme\n");
         if (start.Count > 0) Formula(app, 4, "OnStart", string.Join(";\n", start));
+        if (Browse) Formula(app, 4, "StartScreen", LinkStart);
         output.Files["Src/App.pa.yaml"] = app.ToString();
         _msappScreen = screen; _msappOnVisible = string.Join(";\n", onVisible); _msappOnStart = string.Join(";\n", start);
 
@@ -40820,7 +40988,7 @@ public sealed partial class PowerAppsYaml
         {
             var page = form.Pages[p];
             var onPage = Paged ? $"{PageNow} = {p + 1}" : null;
-            if (Paged) cards.Add(HeaderCard(page.Title, 12, outer: onPage));
+            // (The page's title is in the steps across the top: not again as a card in the form, fix168.)
             foreach (var row in page.Rows) foreach (var c in row) cards.AddRange(CardsFor(c, onPage));
         }
         // As the form of its own: side-by-side fields of a repeating section's row may shrink to fit (else Studio's own
@@ -40852,9 +41020,18 @@ public sealed partial class PowerAppsYaml
             // The item: varItem, else the one named on the app's link (?ID=5; also when OnVisible wasn't copied), else a new one.
             ("Item", "With({pid: Value(Coalesce(Param(\"ID\"), Param(\"id\"), Param(\"Id\")))}, If(!IsBlank(varItem), varItem, !IsBlank(pid), LookUp(" + DataSource + ", " + KeyIs("pid") + "), Defaults(" + DataSource + ")))"),
             ("DefaultMode", "If(IsBlank(varItem) && IsBlank(Coalesce(Param(\"ID\"), Param(\"id\"), Param(\"Id\"))), FormMode.New, FormMode.Edit)"),
-            ("X", "0"), ("Y", "60"), ("Width", "Parent.Width"), ("Height", "Parent.Height - 130"),
-            ("OnSuccess", (savedAfter.Count > 0 ? $"Patch({DataSource}, Self.LastSubmit, {{{string.Join(", ", savedAfter.Select(x => $"{Quote(x.Column)}: {x.Value}"))}}}); " : "") + "Notify(\"Saved\", NotificationType.Success); Set(varItem, Self.LastSubmit); EditForm(Self)" + (Paged ? "; Set(varPage, 1)" : "")),
+            ("X", "0"), ("Y", Paged ? (60 + StepBarHeight).ToString(CultureInfo.InvariantCulture) : "60"), ("Width", "Parent.Width"), ("Height", Paged ? $"Parent.Height - {130 + StepBarHeight}" : "Parent.Height - 130"),
+            ("OnSuccess", (savedAfter.Count > 0 ? $"Patch({DataSource}, Self.LastSubmit, {{{string.Join(", ", savedAfter.Select(x => $"{Quote(x.Column)}: {x.Value}"))}}}); " : "") + "Notify(\"Record saved successfully\", NotificationType.Success); Set(varItem, Self.LastSubmit); " + (Browse && !StaysAfterSave ? "ViewForm(Self); Back()" : "EditForm(Self)") + (Paged ? "; Set(varPage, 1)" : "")),
+            // A save SharePoint refuses (a required column, a permission, the connector): its error said (fix170).
+            ("OnFailure", "Notify(Coalesce(Self.Error, \"The record couldn't be saved.\"), NotificationType.Error)"),
         }, Children: cards));
+        if (Paged)
+        {
+            var bar = StepBar();
+            bar.Props.AddRange(new[] { ("X", "0"), ("Y", "60"), ("Width", "Parent.Width") });
+            Settle(bar);
+            items.Add(bar);
+        }
         // Records already in the list: picked by name in the title bar (the app opened only new records, or one named on its
         // link, so related records, attachments and the other pages of a saved record could never be seen). Saving keeps the
         // record open (its related records show once it exists); New starts another.
@@ -40862,7 +41039,9 @@ public sealed partial class PowerAppsYaml
         var again = Paged ? "; Set(varPage, 1)" : "";
         items.Add(new("cmbOpen", ComboBox, Props: new()
         {
-            ("Items", form.Dataverse is null ? $"Sort({DataSource}, ID, SortOrder.Descending)" : DataSource),
+            // Searched by the list itself (StartsWith on its title, delegable): the combo box's own Search over the list isn't
+            // delegable to SharePoint ("Delegation warning … cmbOpen.SearchItems", fix172).
+            ("Items", form.Dataverse is null ? $"Sort(Filter({DataSource}, StartsWith({Quote(shown)}, Self.SearchText)), ID, SortOrder.Descending)" : $"Filter({DataSource}, StartsWith({Quote(shown)}, Self.SearchText))"),
             ("DisplayFields", $"[{Str(shown)}]"), ("SearchFields", $"[{Str(shown)}]"), ("IsSearchable", "true"), ("SelectMultiple", "false"),
             ("InputTextPlaceholder", "\"Open a record…\""), ("DefaultSelectedItems", "[]"), ("AccessibleLabel", "\"Open a record\""),
             ("OnChange", $"If(!IsBlank(Self.Selected), Set(varItem, Self.Selected); EditForm(frmMain){again})"),
@@ -40881,7 +41060,12 @@ public sealed partial class PowerAppsYaml
         var sw = int.Parse(ButtonWidth(form.SubmitText), CultureInfo.InvariantCulture);
         var submitProps = new List<(string, string)> { ("Text", Str(form.SubmitText)), ("OnSelect", submit), ("X", $"Parent.Width - {20 + cw + 20 + sw}"), ("Y", "Parent.Height - 60"), ("Width", sw.ToString(CultureInfo.InvariantCulture)), ("Height", "40") };
         if (Paged) submitProps.Add(("Visible", $"{PageNow} = {form.Pages.Count}"));
+        if (Browse) submitProps.Add(("DisplayMode", "If(frmMain.Mode = FormMode.View, DisplayMode.Disabled, DisplayMode.Edit)"));
         items.Add(new("btnSubmit", Button, Props: submitProps));
+        // Opened from the list to view (BrowseScreen): Edit makes it editable (fix170).
+        if (Browse)
+            items.Add(new("btnEdit", Button, Props: new() { ("Text", "\"Edit\""), ("OnSelect", "EditForm(frmMain)"), ("Visible", "frmMain.Mode = FormMode.View"),
+                ("X", $"Parent.Width - {20 + cw + 20 + sw + 20 + 110}"), ("Y", "Parent.Height - 60"), ("Width", "110"), ("Height", "40") }));
         items.Add(new("btnCancel", Button, Props: new() { ("Text", Str(form.CancelText)), ("OnSelect", "ResetForm(frmMain); " + (Paged ? "Set(varPage, 1); " : "") + "Back()"), ("X", $"Parent.Width - {20 + cw}"), ("Y", "Parent.Height - 60"), ("Width", cw.ToString(CultureInfo.InvariantCulture)), ("Height", "40") }));
         if (Paged)
         {
@@ -40890,6 +41074,53 @@ public sealed partial class PowerAppsYaml
         }
         return items;
     }
+
+    /// <summary>
+    /// A list's form gets a screen of the list's items before it, as Microsoft's guide to a standalone canvas app over a
+    /// SharePoint list has it (BrowseScreen: a gallery over the list; a row opens its item to view, its pencil to edit; New
+    /// starts one), and FormScreen's Save goes back to it (fix170). Not a Dataverse table's form (Quickbase's apps have their
+    /// own screens).
+    /// </summary>
+    bool Browse => ListForm && form.Dataverse is null;
+
+    /// <summary>
+    /// A form showing related records (another list's items: a List View, or a Quickbase app's related tables) stays open on
+    /// the record it saved, so its related records can be added (R14); any other goes back to the list (Microsoft's guide).
+    /// </summary>
+    bool StaysAfterSave => form.Controls().Any(c => c.Kind == NxControlKind.ListView)
+        || !(form.Made.Contains("Nintex", StringComparison.OrdinalIgnoreCase) || form.Made.Contains("InfoPath", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>BrowseScreen's controls (<see cref="Browse"/>) and its OnVisible (a link to an item, ?ID=5, opens the form at once).</summary>
+    (List<Y> Controls, string OnVisible) BrowseScreen()
+    {
+        var items = new List<Y>
+        {
+            new("lblBrowseTitle", Label, Props: TitleProps(("X", "0"), ("Y", "0"), ("Width", "Parent.Width"))),
+            new("btnBrowseNew", Button, Props: new() { ("Text", "\"New\""), ("OnSelect", "Set(varItem, Blank()); NewForm(frmMain); Navigate(FormScreen)" + (Paged ? "; Set(varPage, 1)" : "")),
+                ("X", "Parent.Width - 130"), ("Y", "10"), ("Width", "110"), ("Height", "40") }),
+            new("txtBrowseSearch", TextInput, Props: new() { ("HintText", "\"Search by title\""), ("Default", "\"\""), ("X", "20"), ("Y", "75"), ("Width", "Min(400, Parent.Width - 40)"), ("Height", "40") }),
+            new("galItems", Gallery, Variant: "Vertical", Props: new()
+            {
+                ("Items", $"Sort(Filter({DataSource}, IsBlank(txtBrowseSearch.Text) || StartsWith(Title, txtBrowseSearch.Text)), ID, SortOrder.Descending)"),
+                ("TemplateSize", "64"), ("TemplatePadding", "0"), ("X", "20"), ("Y", "125"), ("Width", "Parent.Width - 40"), ("Height", "Parent.Height - 145"),
+                ("OnSelect", "Set(varItem, ThisItem); ViewForm(frmMain); Navigate(FormScreen)" + (Paged ? "; Set(varPage, 1)" : "")),
+            }, Children: new()
+            {
+                new("lblItemTitle", Label, Props: new() { ("Text", "Coalesce(ThisItem.Title, \"(no title)\")"), ("X", "16"), ("Y", "6"), ("Width", "Parent.TemplateWidth - 120"), ("Height", "30"), ("Size", "14"), ("FontWeight", "FontWeight.Semibold") }),
+                new("lblItemWhen", Label, Props: new() { ("Text", "\"Changed \" & Text(ThisItem.Modified, DateTimeFormat.ShortDateTime) & \" by \" & ThisItem.Editor.DisplayName"), ("X", "16"), ("Y", "34"), ("Width", "Parent.TemplateWidth - 120"), ("Height", "24"), ("Size", "11"), ("Color", "RGBA(100, 100, 100, 1)") }),
+                new("icoItemEdit", Icon, Props: new() { ("Icon", "Icon.Edit"), ("OnSelect", "Set(varItem, ThisItem); EditForm(frmMain); Navigate(FormScreen)" + (Paged ? "; Set(varPage, 1)" : "")), ("Tooltip", "\"Edit\""),
+                    ("X", "Parent.TemplateWidth - 90"), ("Y", "14"), ("Width", "36"), ("Height", "36") }),
+                new("icoItemOpen", Icon, Props: new() { ("Icon", "Icon.ChevronRight"), ("OnSelect", "Select(Parent)"), ("X", "Parent.TemplateWidth - 46"), ("Y", "14"), ("Width", "36"), ("Height", "36") }),
+                new("lnItem", Label, Props: new() { ("Text", "\"\""), ("Fill", "RGBA(225, 225, 225, 1)"), ("X", "0"), ("Y", "63"), ("Width", "Parent.TemplateWidth"), ("Height", "1") }),
+            }),
+        };
+        // A link naming an item (?ID=5) opens on the form through App.StartScreen (LinkStart): Studio refuses Navigate in a
+        // screen's OnVisible ("Navigate cannot be used here", fix172). FormScreen reads the ID itself when it opens.
+        return (items, "");
+    }
+
+    /// <summary>The screen the app opens on: the form when its link names an item (?ID=5), else the list's items.</summary>
+    const string LinkStart = "If(!IsBlank(Coalesce(Param(\"ID\"), Param(\"id\"), Param(\"Id\"))), FormScreen, BrowseScreen)";
 
     /// <summary>A control's cards; <paramref name="outer"/>: when the section or page it's in shows (a card stands alone in the form, so it says so itself).</summary>
     IEnumerable<Y> CardsFor(NxControl c, string? outer)
@@ -40973,16 +41204,13 @@ public sealed partial class PowerAppsYaml
                 var formula = c.Fx ?? (c.Formula is { } f && Translate(f, self: c) is { } t ? t : null);
                 if (formula is null) Note(c, "Its formula couldn't be translated to Power Fx: it shows nothing until its Text is set.");
                 var n0 = names[c];
-                var props0 = new List<(string, string)> { ("DataField", c.Column is null ? "\"\"" : Str(c.Column)), ("DisplayName", Str(c.Title)), ("Width", $"Parent.Width / 12 * {c.Span}"), ("Height", "90") };
+                var props0 = new List<(string, string)> { ("DataField", c.Column is null ? "\"\"" : Str(c.Column)), ("DisplayName", Str(c.Title)), ("Width", $"Parent.Width / 12 * {c.Span}"), ("Height", "110") };
                 if (c.Column is not null) props0.Add(("Update", formula ?? $"ThisItem.{Quote(c.Column)}"));
                 if (And(outer, Visible(c)) is { } v0) props0.Add(("Visible", v0));
-                yield return new Y($"dc_{n0}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: props0, Children: new()
-                {
-                    new($"key_{n0}", Label, Props: new() { ("Text", "Parent.DisplayName"), ("X", "30"), ("Y", "10"), ("Width", "Parent.Width - 60"), ("Height", "30"), ("FontWeight", "FontWeight.Semibold") }),
-                    c.HtmlResult
-                        ? new($"inp_{n0}", Html, Props: new() { ("HtmlText", formula ?? (c.Column is null ? "\"\"" : $"ThisItem.{Quote(c.Column)}")), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "40") })
-                        : new($"inp_{n0}", Label, Props: new() { ("Text", formula ?? "\"\""), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "40") }),
-                });
+                // Studio's four controls, as on every field's card (fix171); the error under the value.
+                yield return new Y($"dc_{n0}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: props0, Children: CardKids(n0, c.HtmlResult
+                    ? new($"inp_{n0}", Html, Props: new() { ("HtmlText", formula ?? (c.Column is null ? "\"\"" : $"ThisItem.{Quote(c.Column)}")), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "40") })
+                    : new($"inp_{n0}", Label, Props: new() { ("Text", formula ?? "\"\""), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "40") }), 82));
                 yield break;
             }
         }
@@ -41027,13 +41255,71 @@ public sealed partial class PowerAppsYaml
         if (And(outer, Visible(c)) is { } vis) props.Add(("Visible", vis));
         props.Add(("DisplayMode", ReadOnly(c) is { } ro ? $"If({ro}, DisplayMode.View, Parent.DisplayMode)" : "Parent.DisplayMode"));
         input.Props.AddRange(new[] { ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("DisplayMode", "Parent.DisplayMode") });
-        yield return new Y($"dc_{n}", Card, Variant: variant, IsLocked: false, Props: props, Children: new()
-        {
-            new($"key_{n}", Label, Props: new() { ("Text", "Parent.DisplayName & If(And(Parent.Required, Parent.DisplayMode = DisplayMode.Edit), \" *\", \"\")"), ("X", "30"), ("Y", "10"), ("Width", "Parent.Width - 60"), ("Height", "30"), ("FontWeight", "FontWeight.Semibold") }),
-            input,
-            new($"err_{n}", Label, Props: new() { ("Text", "Parent.Error"), ("Visible", "Parent.DisplayMode = DisplayMode.Edit"), ("X", "30"), ("Y", $"{height - 30}"), ("Width", "Parent.Width - 60"), ("Height", "24"), ("Color", "RGBA(168, 0, 0, 1)"), ("Size", "11") }),
-        });
+        yield return new Y($"dc_{n}", Card, Variant: variant, IsLocked: false, Props: props, Children: CardKids(n, input, height - 30));
     }
+
+    /// <summary>
+    /// The list form's data cards and their four controls named as Power Apps Studio names them when it adds a list's
+    /// fields to a form: State_DataCard1 holding StarVisible1, ErrorMessage1, DataCardValue1 and DataCardKey1, numbered card
+    /// by card in the form's order. Every formula naming them (a card's Update, required checks, rules, OnVisible) follows
+    /// (fix171).
+    /// </summary>
+    static readonly Regex ToolName = new(@"\b(?:dc|star|err|inp|key|gal)_[A-Za-z0-9_]+\b", RegexOptions.Compiled);
+
+    void StudioNames(List<Y> screen, List<string> onVisible)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        var k = 0;
+        string Free(string b) { var x = b; for (var i = 2; !taken.Add(x); i++) x = $"{b}_{i}"; return x; }
+        void Find(Y y)
+        {
+            if (y.Control == Card && y.Name.StartsWith("dc_", StringComparison.Ordinal))
+            {
+                var n = y.Name[3..];
+                bool Has(string pre) => y.Children.Any(c => c.Name == pre + n);
+                // The value: the card's input, or a repeating section's gallery of rows.
+                var value = Has("inp_") ? "inp_" : Has("gal_") ? "gal_" : null;
+                if (Has("star_") && Has("err_") && value is not null && Has("key_"))
+                {
+                    k++;
+                    map[$"dc_{n}"] = Free($"{n}_DataCard1");
+                    map[$"star_{n}"] = Free($"StarVisible{k}");
+                    map[$"err_{n}"] = Free($"ErrorMessage{k}");
+                    map[$"{value}{n}"] = Free($"DataCardValue{k}");
+                    map[$"key_{n}"] = Free($"DataCardKey{k}");
+                }
+                // A field's card with no controls of its own (the hidden card that names a new item's Title): Studio's card name.
+                else if (y.Children.Count == 0 && y.Props.Any(p => p.Key == "DataField" && p.Value != "\"\""))
+                    map[$"dc_{n}"] = Free($"{n}_DataCard1");
+            }
+            foreach (var c in y.Children) Find(c);
+        }
+        foreach (var y in screen) Find(y);
+        if (map.Count == 0) return;
+        string Fix(string v) => v.Contains('_') ? ToolName.Replace(v, m => map.TryGetValue(m.Value, out var to) ? to : m.Value) : v;
+        Y Renamed(Y y)
+        {
+            var r = map.TryGetValue(y.Name, out var to) ? y with { Name = to } : y;
+            for (var i = 0; i < r.Props.Count; i++) r.Props[i] = (r.Props[i].Key, Fix(r.Props[i].Value));
+            for (var i = 0; i < r.Children.Count; i++) r.Children[i] = Renamed(r.Children[i]);
+            return r;
+        }
+        for (var i = 0; i < screen.Count; i++) screen[i] = Renamed(screen[i]);
+        for (var i = 0; i < onVisible.Count; i++) onVisible[i] = Fix(onVisible[i]);
+    }
+
+    /// <summary>
+    /// A data card's four controls, as Power Apps Studio makes them (Edit fields): StarVisible (the * of a required field,
+    /// shown while editing), ErrorMessage (the card's error), DataCardValue (the input) and DataCardKey (the field's title).
+    /// Written as star_/err_/inp_/key_ and named as Studio names them once the screen is made (StudioNames, fix171).
+    /// </summary>
+    List<Y> CardKids(string n, Y input, int errorY) => new()
+    {
+        new($"star_{n}", Label, Props: new() { ("Text", "\"*\""), ("Visible", "And(Parent.Required, Parent.DisplayMode = DisplayMode.Edit)"), ("X", "14"), ("Y", "10"), ("Width", "16"), ("Height", "30"), ("Color", "RGBA(168, 0, 0, 1)"), ("FontWeight", "FontWeight.Semibold") }),
+        new($"err_{n}", Label, Props: new() { ("Text", "Parent.Error"), ("Visible", "Parent.DisplayMode = DisplayMode.Edit"), ("X", "30"), ("Y", errorY.ToString(CultureInfo.InvariantCulture)), ("Width", "Parent.Width - 60"), ("Height", "24"), ("Color", "RGBA(168, 0, 0, 1)"), ("Size", "11") }),
+        input,
+        new($"key_{n}", Label, Props: new() { ("Text", "Parent.DisplayName"), ("X", "30"), ("Y", "10"), ("Width", "Parent.Width - 60"), ("Height", "30"), ("FontWeight", "FontWeight.Semibold") }),
+    };
 
     /// <summary>The list's Attachments field: SharePoint's own card (files open, are added and removed, and save with the item).</summary>
     Y AttachmentsCard(NxControl c, string? outer)
@@ -41051,12 +41337,7 @@ public sealed partial class PowerAppsYaml
             };
             if (And(outer, Visible(c)) is { } fv) fprops.Add(("Visible", fv));
             fprops.Add(("DisplayMode", ReadOnly(c) is { } fro ? $"If({fro}, DisplayMode.View, Parent.DisplayMode)" : "Parent.DisplayMode"));
-            return new Y($"dc_{n}", Card, Variant: "ClassicAttachmentsEdit", IsLocked: false, Props: fprops, Children: new()
-            {
-                new($"key_{n}", Label, Props: new() { ("Text", "Parent.DisplayName & If(And(Parent.Required, Parent.DisplayMode = DisplayMode.Edit), \" *\", \"\")"), ("X", "30"), ("Y", "10"), ("Width", "Parent.Width - 60"), ("Height", "30"), ("FontWeight", "FontWeight.Semibold") }),
-                new($"inp_{n}", Attach, Props: new() { ("Items", "If(IsBlank(Parent.Default), Table(), Table({DisplayName: Parent.Default.FileName, Value: Parent.Default.Value}))"), ("MaxAttachments", "1"), ("AddAttachmentText", "\"Attach file\""), ("NoAttachmentsText", "\"There is no file.\""), ("MaxAttachmentsText", "\"Remove the file to attach another.\""), ("AccessibleLabel", "Parent.DisplayName"), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "120"), ("DisplayMode", "Parent.DisplayMode") }),
-                new($"err_{n}", Label, Props: new() { ("Text", "Parent.Error"), ("Visible", "Parent.DisplayMode = DisplayMode.Edit"), ("X", "30"), ("Y", "168"), ("Width", "Parent.Width - 60"), ("Height", "24"), ("Color", "RGBA(168, 0, 0, 1)"), ("Size", "11") }),
-            });
+            return new Y($"dc_{n}", Card, Variant: "ClassicAttachmentsEdit", IsLocked: false, Props: fprops, Children: CardKids(n, new($"inp_{n}", Attach, Props: new() { ("Items", "If(IsBlank(Parent.Default), Table(), Table({DisplayName: Parent.Default.FileName, Value: Parent.Default.Value}))"), ("MaxAttachments", "1"), ("AddAttachmentText", "\"Attach file\""), ("NoAttachmentsText", "\"There is no file.\""), ("MaxAttachmentsText", "\"Remove the file to attach another.\""), ("AccessibleLabel", "Parent.DisplayName"), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "120"), ("DisplayMode", "Parent.DisplayMode") }), 168));
         }
         var props = new List<(string, string)>
         {
@@ -41067,12 +41348,7 @@ public sealed partial class PowerAppsYaml
         props.Add(("DisplayMode", ReadOnly(c) is { } ro ? $"If({ro}, DisplayMode.View, Parent.DisplayMode)" : "Parent.DisplayMode"));
         if (c.Column is { } col && !col.Equals("Attachments", StringComparison.OrdinalIgnoreCase))
             Note(c, $"Nintex bound it to “{col}”; the app uses the list's Attachments (files are kept with the item, as SharePoint does).");
-        return new Y($"dc_{n}", Card, Variant: "ClassicAttachmentsEdit", IsLocked: false, Props: props, Children: new()
-        {
-            new($"key_{n}", Label, Props: new() { ("Text", "Parent.DisplayName & If(And(Parent.Required, Parent.DisplayMode = DisplayMode.Edit), \" *\", \"\")"), ("X", "30"), ("Y", "10"), ("Width", "Parent.Width - 60"), ("Height", "30"), ("FontWeight", "FontWeight.Semibold") }),
-            new($"inp_{n}", Attach, Props: new() { ("Items", "Parent.Default"), ("MaxAttachments", "10"), ("AddAttachmentText", "\"Attach file\""), ("NoAttachmentsText", "\"There is nothing attached.\""), ("AccessibleLabel", "Parent.DisplayName"), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "170"), ("DisplayMode", "Parent.DisplayMode") }),
-            new($"err_{n}", Label, Props: new() { ("Text", "Parent.Error"), ("Visible", "Parent.DisplayMode = DisplayMode.Edit"), ("X", "30"), ("Y", "218"), ("Width", "Parent.Width - 60"), ("Height", "24"), ("Color", "RGBA(168, 0, 0, 1)"), ("Size", "11") }),
-        });
+        return new Y($"dc_{n}", Card, Variant: "ClassicAttachmentsEdit", IsLocked: false, Props: props, Children: CardKids(n, new($"inp_{n}", Attach, Props: new() { ("Items", "Parent.Default"), ("MaxAttachments", "10"), ("AddAttachmentText", "\"Attach file\""), ("NoAttachmentsText", "\"There is nothing attached.\""), ("AccessibleLabel", "Parent.DisplayName"), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "170"), ("DisplayMode", "Parent.DisplayMode") }), 218));
     }
 
     List<NxListSpec>? viewSpecs;
@@ -41160,6 +41436,46 @@ public sealed partial class PowerAppsYaml
 
     static int RadioHeight(int choices) => Math.Max(1, choices) * 42 + 20;
 
+    /// <summary>
+    /// The height an HTML text needs, as a formula of its own width: each heading and paragraph its lines (its characters at
+    /// their average width, wrapped at the control's width) and margins. Power Apps' AutoHeight doesn't grow an HTML text in a
+    /// form's card or a container's row: the page intros were cut off under their heading (fix172).
+    /// </summary>
+    static string HtmlHeight(string html)
+    {
+        var parts = HtmlBlocks(html).Select(b => $"{b.Fixed} + {b.Line} * Max(1, RoundUp({(b.Chars * b.CharWidth).ToString("0", CultureInfo.InvariantCulture)} / Max(Self.Width - 20, 100), 0))");
+        return "16 + " + string.Join(" + ", parts.DefaultIfEmpty("24"));
+    }
+
+    /// <summary>The same height at a given width (a container's row adds its cells' heights before Studio knows widths).</summary>
+    static int HtmlHeightAt(string html, int width) =>
+        16 + HtmlBlocks(html).Sum(b => b.Fixed + b.Line * Math.Max(1, (int)Math.Ceiling(b.Chars * b.CharWidth / Math.Max(width - 20, 100))));
+
+    static List<(int Fixed, int Line, int Chars, double CharWidth)> HtmlBlocks(string html)
+    {
+        var list = new List<(int, int, int, double)>();
+        var text = Regex.Replace(html ?? "", @"\{\{fx:[^}]*\}\}", "0000000000");   // an inserted value: about ten characters
+        text = Regex.Replace(text, @"<br\s*/?>", "\n", RegexOptions.IgnoreCase);
+        var blocks = Regex.Matches(text, @"<(h[1-6]|p|div|li)\b[^>]*>([\s\S]*?)</\1>", RegexOptions.IgnoreCase);
+        var rest = Regex.Replace(text, @"<(h[1-6]|p|div|li)\b[^>]*>[\s\S]*?</\1>", "\n", RegexOptions.IgnoreCase);
+        IEnumerable<(string Tag, string Inner)> all = blocks.Select(m => (m.Groups[1].Value.ToLowerInvariant(), m.Groups[2].Value)).Append(("p", rest));
+        foreach (var (tag, inner) in all)
+            foreach (var para in inner.Split('\n'))
+            {
+                var plain = NacFormReader.Plain(para);
+                if (plain.Length == 0) continue;
+                list.Add(tag switch
+                {
+                    "h1" => (28, 44, plain.Length, 17.0),
+                    "h2" => (24, 36, plain.Length, 14.5),
+                    "h3" => (20, 30, plain.Length, 12.0),
+                    "h4" or "h5" or "h6" => (16, 26, plain.Length, 10.0),
+                    _ => (16, 24, plain.Length, 8.6),
+                });
+            }
+        return list;
+    }
+
     Y HeaderCard(string text, int span, bool html = false, NxControl? ctl = null, string? outer = null)
     {
         var n = ctl is not null ? names[ctl] : Unique(new NxControl { Name = "Header " + text });
@@ -41167,7 +41483,7 @@ public sealed partial class PowerAppsYaml
         var props = new List<(string, string)> { ("DataField", "\"\""), ("Width", $"Parent.Width / 12 * {span}"), ("Height", html ? $"Max(60, html_{n}.Height + 10)" : "50") };
         if (And(outer, ctl is not null ? Visible(ctl) : null) is { } vis) props.Add(("Visible", vis));
         var child = html
-            ? new Y($"html_{n}", Html, Props: new() { ("HtmlText", Str(text)), ("X", "20"), ("Y", "0"), ("Width", "Parent.Width - 40"), ("AutoHeight", "true") })
+            ? new Y($"html_{n}", Html, Props: new() { ("HtmlText", Str(text)), ("X", "20"), ("Y", "0"), ("Width", "Parent.Width - 40"), ("Height", HtmlHeight(text)) })
             : new Y($"hdr_{n}", Label, Props: new() { ("Text", Str(NacFormReader.Plain(text))), ("X", "20"), ("Y", "10"), ("Width", "Parent.Width - 40"), ("Height", "36"), ("Size", "16"), ("FontWeight", "FontWeight.Semibold") });
         return new Y($"dc_{n}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: props, Children: new() { child });
     }
@@ -41186,13 +41502,19 @@ public sealed partial class PowerAppsYaml
             ? $"Its rows are kept in {c.Column} as JSON text, a row's fields by their names: rows Nintex saved there as JSON open when Nintex used the same field names (check an item saved by Nintex); XML rows are read too."
             : $"Its rows are kept in {c.Column}: items saved by Nintex open with their rows (read from Nintex's XML{(Inner(c).Count > 0 ? ", the inner sections' rows too" : "")}); saved again from the app, the column holds JSON. Flows that read Nintex's XML from this column need to read JSON instead (json(...)).");
         var props = new List<(string, string)> { ("DataField", Str(c.Column)), ("DisplayName", Str(c.Title)), ("Update", RowsValue(c)), ("Width", "Parent.Width"),
-            ("Height", parts.Count > 3 ? $"{parts[^1].Name}.Y + {parts[^1].Name}.Height + 14" : "100 + " + $"gal_{n}.Height") };
+            ("Height", parts.Count > 3 ? $"{parts[^1].Name}.Y + {parts[^1].Name}.Height + 40" : "126 + " + $"gal_{n}.Height") };
         if (And(outer, Visible(c)) is { } vis) props.Add(("Visible", vis));
-        var children = new List<Y> { new($"key_{n}", Label, Props: new() { ("Text", "Parent.DisplayName"), ("X", "30"), ("Y", "10"), ("Width", "Parent.Width - 60"), ("Height", "30"), ("FontWeight", "FontWeight.Semibold") }) };
-        foreach (var y in parts) { y.Props.AddRange(new[] { ("X", "30"), ("Width", "Parent.Width - 60") }); children.Add(y); }
+        // Studio's four controls (fix171): the star, the error (at the card's foot), the rows' gallery as the value, the title.
+        var four = CardKids(n, new Y($"gal_{n}", Label), 0);
+        four[1].Props.RemoveAll(p => p.Key == "Y");
+        four[1].Props.Add(("Y", "Parent.Height - 28"));
+        var children = new List<Y> { four[0], four[1], four[3] };
+        // (The Add button keeps its own width, on the left: across the card it was a bar, fix169.)
+        // (Add buttons, its own and those of sections inside it, keep their own width, as Nintex's: fix172.)
+        foreach (var y in parts) { y.Props.Add(("X", "30")); if (!y.Name.StartsWith("add_", StringComparison.Ordinal)) y.Props.Add(("Width", "Parent.Width - 60")); children.Add(y); }
         // Fixed places: header, gallery, then the button under it.
         parts[0].Props.Add(("Y", "40"));
-        parts[1].Props.Add(("Y", "70"));
+        parts[1].Props.Add(("Y", $"hdr_{n}.Y + hdr_{n}.Height + 4"));
         parts[2].Props.Add(("Y", $"gal_{n}.Y + gal_{n}.Height + 4"));
         // A section inside it: under the button, one part under another.
         for (var k = 3; k < parts.Count; k++) parts[k].Props.Add(("Y", $"{parts[k - 1].Name}.Y + {parts[k - 1].Name}.Height + {(k % 4 == 3 ? 12 : 2)}"));
@@ -41277,12 +41599,9 @@ public sealed partial class PowerAppsYaml
         {
             new("lblTitle", Label, Props: TitleProps()),
         };
-        if (Paged)
-            rows.Add(new Y("lblPage", Label, Props: new()
-            {
-                ("Text", $"\"Page \" & {PageNow} & \" of {form.Pages.Count}: \" & Switch({PageNow}, {string.Join(", ", form.Pages.Select((p, i) => $"{i + 1}, {Str(p.Title)}"))})"),
-                ("Height", "40"), ("Size", "16"), ("FontWeight", "FontWeight.Semibold"), ("PaddingLeft", "20"),
-            }));
+        // Several pages: Nintex's steps across the top (each page's number and title; the page shown, the ones done), not a
+        // "Page 2 of 4" line (fix168).
+        if (Paged) rows.Add(StepBar());
         for (var p = 0; p < form.Pages.Count; p++)
         {
             var page = form.Pages[p];
@@ -41309,6 +41628,48 @@ public sealed partial class PowerAppsYaml
         }, Children: rows);
         Settle(root);
         return new List<Y> { root };
+    }
+
+    const int StepBarHeight = 84;
+
+    /// <summary>
+    /// A form of several pages: its steps across the top, as Nintex shows them. Each page's number in a circle and its title
+    /// under it; the page shown in the app's colour on a grey tab, the pages before it ticked, the ones after it plain.
+    /// Pressing a step opens its page (as Nintex's steps do). <see cref="PageNow"/> is the page shown.
+    /// </summary>
+    Y StepBar()
+    {
+        var steps = new List<Y>();
+        for (var p = 0; p < form.Pages.Count; p++)
+        {
+            var k = (p + 1).ToString(CultureInfo.InvariantCulture);
+            var no = new Y($"stepNo{k}", Button, Props: new()
+            {
+                ("Text", $"If({PageNow} > {k}, \"✓\", \"{k}\")"), ("OnSelect", $"Set(varPage, {k})"),
+                ("Width", "34"), ("Height", "34"), ("Size", "12"), ("FontWeight", "FontWeight.Semibold"),
+                ("RadiusTopLeft", "17"), ("RadiusTopRight", "17"), ("RadiusBottomLeft", "17"), ("RadiusBottomRight", "17"),
+                ("Fill", $"If({PageNow} = {k}, {TitleFill}, {PageNow} > {k}, RGBA(50, 50, 50, 1), RGBA(255, 255, 255, 1))"),
+                ("Color", $"If({PageNow} >= {k}, RGBA(255, 255, 255, 1), RGBA(90, 90, 90, 1))"),
+                ("HoverFill", $"If({PageNow} = {k}, {TitleFill}, RGBA(230, 230, 230, 1))"), ("HoverColor", $"If({PageNow} = {k}, RGBA(255, 255, 255, 1), RGBA(50, 50, 50, 1))"),
+                ("BorderColor", "RGBA(150, 150, 150, 1)"), ("BorderThickness", $"If({PageNow} < {k}, 1, 0)"),
+                ("PaddingLeft", "0"), ("PaddingRight", "0"), ("AlignInContainer", "AlignInContainer.Center"),
+            });
+            var title = new Y($"stepTitle{k}", Label, Props: new()
+            {
+                ("Text", Str(form.Pages[p].Title)), ("Align", "Align.Center"), ("Height", "30"), ("Size", "12"),
+                ("FontWeight", $"If({PageNow} = {k}, FontWeight.Semibold, FontWeight.Normal)"), ("Color", "RGBA(50, 50, 50, 1)"),
+            });
+            steps.Add(new Y($"step{k}", Container, Variant: "AutoLayout", Props: new()
+            {
+                ("LayoutDirection", "LayoutDirection.Vertical"), ("LayoutGap", "4"), ("PaddingTop", "8"), ("FillPortions", "1"),
+                ("Height", (StepBarHeight - 4).ToString(CultureInfo.InvariantCulture)), ("Fill", $"If({PageNow} = {k}, RGBA(237, 237, 237, 1), RGBA(0, 0, 0, 0))"),
+            }, Children: new() { no, title }));
+        }
+        return new Y("cntSteps", Container, Variant: "AutoLayout", Props: new()
+        {
+            ("LayoutDirection", "LayoutDirection.Horizontal"), ("LayoutGap", "0"), ("Height", StepBarHeight.ToString(CultureInfo.InvariantCulture)),
+            ("PaddingLeft", "20"), ("PaddingRight", "20"), ("BorderColor", "RGBA(210, 210, 210, 1)"), ("BorderThickness", "0"),
+        }, Children: steps) { Height = StepBarHeight };
     }
 
     /// <summary>The title as a bar across the top (the app's colour, white text), as the preview shows it.</summary>
@@ -41419,9 +41780,9 @@ public sealed partial class PowerAppsYaml
             case NxControlKind.Label:
             case NxControlKind.Image:
             {
-                var props = new List<(string, string)> { ("HtmlText", HtmlFx(c)), ("FillPortions", c.Span.ToString(CultureInfo.InvariantCulture)), ("AutoHeight", "true") };
+                var props = new List<(string, string)> { ("HtmlText", HtmlFx(c)), ("FillPortions", c.Span.ToString(CultureInfo.InvariantCulture)), ("Height", HtmlHeight(c.Html ?? c.Title)) };
                 if (Visible(c) is { } v) props.Add(("Visible", v));
-                return new Y($"html_{n}", Html, Props: props) { Height = 80 };
+                return new Y($"html_{n}", Html, Props: props) { Height = HtmlHeightAt(c.Html ?? c.Title, 1300 * c.Span / 12) };
             }
             case NxControlKind.Section:
             {
@@ -41608,7 +41969,7 @@ public sealed partial class PowerAppsYaml
         if (Visible(c) is { } v) props.Add(("Visible", v));
         var children = new List<Y> { new($"key_{n}", Label, Props: new() { ("Text", Str(c.Title)), ("Height", "30"), ("FontWeight", "FontWeight.Semibold") }) };
         children.AddRange(parts);
-        var rowHeight = Math.Max(48, Fields(c).Select(RowInputHeight).DefaultIfEmpty(40).Max() + 12);
+        var rowHeight = _repTemplate.TryGetValue(n, out var boxed) ? boxed - 26 : Math.Max(48, Fields(c).Select(RowInputHeight).DefaultIfEmpty(40).Max() + 12);
         return new Y($"rep_{n}", Container, Variant: "AutoLayout", Props: props, Children: children) { Height = 30 + 26 + rowHeight + 4 + 36 + 30 };
     }
 
@@ -41617,6 +41978,12 @@ public sealed partial class PowerAppsYaml
     {
         var n = names[c];
         var fields = Fields(c);
+        // Laid out over more than one line in Nintex (NPP Type, NPP ID / Networks to Inc/Exc, Networks): each row a box laid out
+        // the same way, its fields' titles over them, its bin at its top right (fix169). One line stays a table.
+        // Every row a box as Nintex shows it, also a section on one line, with its row's calculated values in their places and,
+        // in a list's form, the sections inside it as boxes too (fix172). A start form's section with sections inside keeps
+        // them in each row (below).
+        if ((inCard || Inner(c).Count == 0) && CardLayout(c, fields.Concat(RowCalcs(c)).ToList(), always: true) is { } lines) return CardParts(c, lines, inCard);
         var rowHeight = Math.Max(48, fields.Select(f => RowInputHeight(f)).DefaultIfEmpty(40).Max() + 12);
         var heads = fields.Select(f => (Y)new($"h_{names[f]}", Label, Props: new() { ("Text", Str(f.Title) + (f.Required ? " & \" *\"" : "")), ("FillPortions", "1"), ("Height", "26"), ("Size", "11"), ("FontWeight", "FontWeight.Semibold") })).ToList();
         heads.Add(new($"hbin_{n}", Label, Props: new() { ("Text", "\"\""), ("Width", "40"), ("Height", "26") }));
@@ -41718,10 +42085,164 @@ public sealed partial class PowerAppsYaml
         }, Children: template);
         if (detail) Note(c, $"Its repeating section{(inner.Count > 1 ? "s" : "")} inside ({string.Join(", ", inner.Select(i => i.Title))}) show{(inner.Count > 1 ? "" : "s")} under its gallery, for the row picked with the pencil on the row's left (highlighted), over {string.Join(", ", inner.Select(Col))}: Power Apps nests galleries only 2 deep and the form is one. All of it is saved together as JSON.");
         else if (inner.Count > 0) Note(c, $"Its repeating section{(inner.Count > 1 ? "s" : "")} inside ({string.Join(", ", inner.Select(i => i.Title))}) became a gallery in each row over {string.Join(", ", inner.Select(Col))} (each row knows its outer row by number); all of it is saved together as JSON.");
-        var add = new Y($"add_{n}", Button, Props: new() { ("Text", "\"Add a row\""), ("OnSelect", $"Collect({Col(c)}, {NewRecord(c)})"), ("Width", "150"), ("Height", "36") });
-        if (inCard) add.Props.Add(("DisplayMode", "Parent.DisplayMode"));
+        var add = AddRowButton(c, inCard);
         return new List<Y> { header, gallery, add }.Concat(details).ToList();
     }
+
+    /// <summary>
+    /// A repeating section's Add button as Nintex shows it: "Add new row", as wide as its text, under the rows on the left
+    /// (not a bar across the form), outlined (fix169).
+    /// </summary>
+    Y AddRowButton(NxControl c, bool inCard)
+    {
+        var add = new Y($"add_{names[c]}", Button, Props: new()
+        {
+            ("Text", "\"Add new row\""), ("OnSelect", $"Collect({Col(c)}, {NewRecord(c)})"), ("Width", "150"), ("Height", "36"),
+            ("Fill", "RGBA(255, 255, 255, 1)"), ("Color", "RGBA(50, 50, 50, 1)"), ("BorderColor", "RGBA(150, 150, 150, 1)"), ("BorderThickness", "1"),
+            ("HoverFill", "RGBA(240, 240, 240, 1)"), ("HoverColor", "RGBA(50, 50, 50, 1)"), ("PressedFill", "RGBA(225, 225, 225, 1)"), ("PressedColor", "RGBA(50, 50, 50, 1)"),
+            ("AlignInContainer", "AlignInContainer.Start"),
+        });
+        if (inCard) add.Props.Add(("DisplayMode", "Parent.DisplayMode"));
+        return add;
+    }
+
+    /// <summary>
+    /// A repeating section's fields in the lines Nintex lays them out in (a section inside it: its own lines), each with its
+    /// width (span of 12); null when they fit one line (shown as a table, its titles once above the rows).
+    /// </summary>
+    List<List<(NxControl F, int Span)>>? CardLayout(NxControl rep, List<NxControl> fields, bool always = false)
+    {
+        var wanted = new HashSet<NxControl>(fields, ReferenceEqualityComparer.Instance);
+        var lines = new List<List<(NxControl, int)>>();
+        void Walk(IEnumerable<List<NxControl>> rows)
+        {
+            foreach (var row in rows)
+            {
+                var line = new List<(NxControl, int)>();
+                foreach (var ctl in row)
+                    if (ctl.Kind == NxControlKind.Section) { if (line.Count > 0) { lines.Add(line); line = new(); } Walk(ctl.Rows); }
+                    else if (wanted.Contains(ctl)) line.Add((ctl, Math.Clamp(ctl.Span, 1, 12)));
+                if (line.Count > 0) lines.Add(line);
+            }
+        }
+        Walk(rep.Rows);
+        // Every field placed once (one not met on the way is added on a line of its own, never lost).
+        var placed = new HashSet<NxControl>(lines.SelectMany(l => l.Select(x => x.Item1)), ReferenceEqualityComparer.Instance);
+        foreach (var f in fields.Where(f => !placed.Contains(f))) lines.Add(new() { (f, 12) });
+        return lines.Count > 1 || always && lines.Count > 0 ? lines : null;
+    }
+
+    /// <summary>
+    /// A repeating section whose rows are boxes laid out as Nintex's (<see cref="CardLayout"/>): each box its fields in
+    /// Nintex's lines and widths, each title over its field (the form's own title size), the bin at the top right, no table
+    /// header. A row's calculated value shows in its place. In a list's form, a section inside this one shows under it for
+    /// the row picked with the arrow at the box's top left (highlighted), its rows boxes too: Power Apps won't nest a gallery
+    /// in a gallery inside a form. The gallery is as tall as its rows (nothing left when the last one is removed); the bin
+    /// hides at the section's minimum rows (fix172).
+    /// </summary>
+    List<Y> CardParts(NxControl c, List<List<(NxControl F, int Span)>> lines, bool inCard, string? items = null, string? addOnSelect = null, string? visible = null)
+    {
+        var n = names[c];
+        var col = items ?? Col(c);
+        var inner = items is null && inCard ? Inner(c) : new List<NxControl>();
+        var cur = $"Coalesce(varRow_{n}, First({Col(c)}).Row)";
+        int LineHeight(List<(NxControl F, int Span)> l) => 24 + l.Max(x => x.F.Kind == NxControlKind.Calculated ? 40 : RowInputHeight(x.F));
+        const int pad = 12, gap = 10, top = 32;
+        var boxHeight = pad + top + gap + lines.Sum(LineHeight) + gap * (lines.Count - 1) + pad;
+        var templateSize = boxHeight + 12;
+        var removeRow = string.Concat(inner.Select(i => $"RemoveIf({Col(i)}, Outer = ThisItem.Row); ")) + $"Remove({Col(c)}, ThisItem)";
+        if (inner.Count > 0) removeRow = $"If(varRow_{n} = ThisItem.Row, Set(varRow_{n}, Blank())); " + removeRow;
+        var bin = new Y($"bin_{n}", Icon, Props: new() { ("Icon", "Icon.Trash"), ("OnSelect", removeRow), ("Width", "32"), ("Height", "32"), ("Tooltip", "\"Remove this row\""), ("Color", "RGBA(90, 90, 90, 1)") });
+        if (c.MinRows > 0) bin.Props.Add(("Visible", $"CountRows({col}) > {c.MinRows}"));
+        if (inCard) bin.Props.Add(("DisplayMode", "Parent.DisplayMode"));
+        var topBar = new List<Y>();
+        if (inner.Count > 0)
+            topBar.Add(new Y($"pick_{n}", Icon, Props: new() { ("Icon", $"If(ThisItem.Row = {cur}, Icon.ChevronDown, Icon.ChevronRight)"), ("OnSelect", $"Set(varRow_{n}, ThisItem.Row)"), ("Width", "32"), ("Height", "32"),
+                ("Tooltip", Str($"Show this row's {string.Join(", ", inner.Select(i => i.Title))}")), ("Color", "RGBA(90, 90, 90, 1)") }));
+        topBar.Add(bin);
+        var boxChildren = new List<Y>
+        {
+            new($"btop_{n}", Container, Variant: "AutoLayout", Props: new() { ("LayoutDirection", "LayoutDirection.Horizontal"),
+                ("LayoutJustifyContent", inner.Count > 0 ? "LayoutJustifyContent.SpaceBetween" : "LayoutJustifyContent.End"), ("Height", top.ToString(CultureInfo.InvariantCulture)) }, Children: topBar),
+        };
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var h = LineHeight(lines[i]);
+            var cells = new List<Y>();
+            foreach (var (f, span) in lines[i])
+            {
+                Y input;
+                if (f.Kind == NxControlKind.Calculated)
+                {
+                    // A row's calculated value (Line total = Qty * Unit price): worked out from the row's fields, not typed.
+                    var fx = Translate(f.Formula!, self: f);
+                    if (fx is null) Note(f, $"Its formula ({f.Formula}) couldn't be translated: the row shows nothing there.");
+                    input = new Y($"g_{names[f]}", Label, Props: new() { ("Text", fx is null ? "\"\"" : $"Text({fx})"), ("Height", "40"), ("FontWeight", "FontWeight.Semibold"),
+                        ("Fill", "RGBA(244, 244, 244, 1)"), ("PaddingLeft", "8") });
+                }
+                else
+                {
+                    input = RowInput(c, f);
+                    input.Props.RemoveAll(p => p.Key == "FillPortions");
+                }
+                var title = new Y($"rl_{names[f]}", Label, Props: new() { ("Text", Str(f.Title) + (f.Required ? " & \" *\"" : "")), ("Height", "22"), ("FontWeight", "FontWeight.Semibold") });
+                if (Visible(f) is { } v) title.Props.Add(("Visible", v));
+                cells.Add(new Y($"rc_{names[f]}", Container, Variant: "AutoLayout", Props: new()
+                {
+                    ("LayoutDirection", "LayoutDirection.Vertical"), ("LayoutGap", "2"), ("FillPortions", span.ToString(CultureInfo.InvariantCulture)), ("Height", h.ToString(CultureInfo.InvariantCulture)),
+                }, Children: new() { title, input }));
+            }
+            // A line not filling the 12 columns keeps its fields at their widths (Nintex leaves the rest of the line empty).
+            var rest = 12 - lines[i].Sum(x => x.Span);
+            if (rest > 0) cells.Add(new Y($"rgap{i + 1}_{n}", Label, Props: new() { ("Text", "\"\""), ("FillPortions", rest.ToString(CultureInfo.InvariantCulture)), ("Height", "10") }));
+            boxChildren.Add(new Y($"rline{i + 1}_{n}", Container, Variant: "AutoLayout", Props: new()
+            {
+                ("LayoutDirection", "LayoutDirection.Horizontal"), ("LayoutGap", "16"), ("Height", h.ToString(CultureInfo.InvariantCulture)),
+            }, Children: cells));
+        }
+        var box = new Y($"grow_{n}", Container, Variant: "AutoLayout", Props: new()
+        {
+            ("LayoutDirection", "LayoutDirection.Vertical"), ("LayoutGap", gap.ToString(CultureInfo.InvariantCulture)),
+            ("PaddingTop", pad.ToString(CultureInfo.InvariantCulture)), ("PaddingBottom", pad.ToString(CultureInfo.InvariantCulture)), ("PaddingLeft", "16"), ("PaddingRight", "16"),
+            ("Fill", inner.Count > 0 ? $"If(ThisItem.Row = {cur}, RGBA(232, 241, 251, 1), RGBA(255, 255, 255, 1))" : "RGBA(255, 255, 255, 1)"),
+            ("BorderColor", "RGBA(200, 200, 200, 1)"), ("BorderThickness", "1"),
+            ("X", "0"), ("Y", "0"), ("Width", "Parent.TemplateWidth - 16"), ("Height", boxHeight.ToString(CultureInfo.InvariantCulture)),
+        }, Children: boxChildren);
+        Settle(box);
+        var gallery = new Y($"gal_{n}", Gallery, Variant: "Vertical", Props: new()
+        {
+            ("Items", col), ("TemplateSize", templateSize.ToString(CultureInfo.InvariantCulture)), ("TemplatePadding", "0"),
+            // As tall as its rows, all of them as in Nintex (the form scrolls; past 20 the gallery does), none left when emptied.
+            ("Height", $"Min(CountRows({col}), 20) * {templateSize} + 4"),
+        }, Children: new() { box });
+        if (visible is not null) gallery.Props.Add(("Visible", visible));
+        // No titles above the rows (each box has its own): an empty header keeps the parts' places (header, rows, button).
+        var header = new Y($"hdr_{n}", Container, Variant: "AutoLayout", Props: new() { ("LayoutDirection", "LayoutDirection.Horizontal"), ("Height", "0"), ("Visible", "false") }, Children: new());
+        _repTemplate[n] = templateSize;
+        var add = AddRowButton(c, inCard);
+        if (addOnSelect is not null) { add.Props.RemoveAll(p => p.Key == "OnSelect"); add.Props.Add(("OnSelect", addOnSelect)); }
+        if (visible is not null) add.Props.Add(("Visible", visible));
+        var parts = new List<Y> { header, gallery, add };
+        foreach (var i in inner)
+        {
+            var m = names[i];
+            var shown = $"!IsEmpty({Col(c)})";
+            var ilines = CardLayout(i, Fields(i).Concat(RowCalcs(i)).ToList(), always: true) ?? new() { };
+            if (ilines.Count == 0) continue;
+            var picked = $"LookUp({Col(c)}, Row = {cur})";
+            var firstField = Fields(c).FirstOrDefault(f => f.Kind is NxControlKind.Text or NxControlKind.Choice);
+            var which = firstField is null ? "\"the highlighted row\"" : $"Coalesce(Text({picked}.{Ident(firstField)}), \"the highlighted row\")";
+            parts.Add(new Y($"key_{m}", Label, Props: new() { ("Text", $"{Str(i.Title)} & \" for \" & {which}"), ("Height", "30"), ("FontWeight", "FontWeight.Semibold"), ("Visible", shown) }));
+            var ip = CardParts(i, ilines, inCard, items: $"Filter({Col(i)}, Outer = {cur})",
+                addOnSelect: $"Collect({Col(i)}, {Record(i).Replace("Outer: 1, Row: 1", $"Outer: {cur}, Row: Coalesce(Max({Col(i)}, Row), 0) + 1")})", visible: shown);
+            parts.AddRange(ip);
+        }
+        if (inner.Count > 0) Note(c, $"Its repeating section{(inner.Count > 1 ? "s" : "")} inside ({string.Join(", ", inner.Select(i => i.Title))}) show{(inner.Count > 1 ? "" : "s")} under it as boxes, for the row picked with the arrow at a box's top left (highlighted), over {string.Join(", ", inner.Select(Col))}: Power Apps won't nest a gallery in a gallery inside a form. All of it is saved together as JSON.");
+        return parts;
+    }
+
+    /// <summary>A repeating section's row height when its rows are boxes (CardParts), by its name.</summary>
+    readonly Dictionary<string, int> _repTemplate = new(StringComparer.Ordinal);
 
     int RowInputHeight(NxControl f) => f.Kind switch
     {
@@ -41746,7 +42267,8 @@ public sealed partial class PowerAppsYaml
                 break;
             case NxControlKind.Date:
             case NxControlKind.DateTime:
-                y = new(n, DatePicker, Props: new() { ("DefaultDate", $"ThisItem.{field}"), ("OnChange", On("Self.SelectedDate")) });
+                // (Its hint as the form's date pickers': without one Power Apps shows a sample date, 12/31/2001, in grey: fix172.)
+                y = new(n, DatePicker, Props: new() { ("DefaultDate", $"ThisItem.{field}"), ("InputTextPlaceholder", DateHint), ("OnChange", On("Self.SelectedDate")) });
                 break;
             case NxControlKind.YesNo:
                 y = new(n, Toggle, Props: new() { ("Default", $"ThisItem.{field}"), ("OnChange", On("Self.Value")) });
@@ -42436,6 +42958,8 @@ public sealed partial class PowerAppsYaml
         sb.Append("Copy the App properties from `Src/App.pa.yaml` into the App object the same way (or set them in its properties)");
         sb.Append(output.Files["Src/FormScreen.pa.yaml"].Contains("OnVisible:", StringComparison.Ordinal) ? ", and the screen's OnVisible from `Src/FormScreen.pa.yaml`.\n\n" : ".\n\n");
         // A played or published app opens on its first screen: an empty Screen1 above the pasted one shows a white page.
+        if (output.Files.ContainsKey("Src/BrowseScreen.pa.yaml"))
+            sb.Append("**The list's items (BrowseScreen).** Paste `Src/BrowseScreen.pa.yaml` too, after FormScreen (it opens FormScreen): a gallery of the list's items (a row opens its item to view, the pencil to edit, New starts one), as Microsoft's guide to a standalone canvas app over a SharePoint list has it. Make BrowseScreen the screen the app opens on; FormScreen's Save and Cancel go back to it.\n\n");
         sb.Append("**Make it the screen the app opens on.** A published app opens on the first screen in the tree view: if the pasted screen isn't the first (an empty Screen1 above it), the app opens on a white page. Drag the pasted screen to the top of the tree view (or delete the empty Screen1), or set the App's **StartScreen** to the pasted screen. Then save and publish again.\n\n");
         if (Paged) sb.Append($"The form has {form.Pages.Count} pages: one shows at a time (varPage), with Back and Next; Submit is on the last.\n\n");
         if (Repeats().Any()) sb.Append($"Repeating sections are galleries over collections ({string.Join(", ", Repeats().Select(Col))}), each starting with one empty row (App.OnStart).\n\n");
