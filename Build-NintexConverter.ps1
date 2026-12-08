@@ -36676,6 +36676,24 @@ namespace Toolkit.Core.Nintex;
 /// </summary>
 public static class NacFormReader
 {
+    /// <summary>
+    /// Nintex's vertical pages: the export's page settings (or form settings) name a vertical layout, under one of the names
+    /// it has used (layout, pageLayout, orientation, navigation, style, type), or say so with a flag (fix173).
+    /// </summary>
+    static bool VerticalPages(JsonNode root)
+    {
+        foreach (var o in new[] { root["pageSettings"], root["settings"], root["formSettings"], root["layoutSettings"], root }.OfType<JsonObject>())
+            foreach (var (k, v) in o)
+            {
+                if (v is not JsonValue jv) continue;
+                var key = k.ToLowerInvariant();
+                if (key is "verticalpages" or "isvertical" or "verticalnavigation" && Bool(jv)) return true;
+                if ((key.Contains("layout") || key.Contains("orient") || key.Contains("navigation") || key.Contains("pagestyle") || key is "style" or "type" or "pagetype" or "display" or "displaytype")
+                    && Str(jv) is { } sv && sv.Contains("vertical", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+        return false;
+    }
+
     public static bool IsForm(JsonNode? root) => root is JsonObject o && o["rows"] is JsonArray && (o["formType"] is not null || o["ruleGroups"] is not null || o["pageSettings"] is not null);
 
     public static NxForm Read(string json, string? fileName = null)
@@ -36704,6 +36722,7 @@ public static class NacFormReader
         form.Name = Str(root["name"]) is { Length: > 0 } n ? n : Path.GetFileNameWithoutExtension(fileName ?? "Form");
         var pages = Arr(root["pageSettings"]?["pages"]).OfType<JsonObject>().Select(p => new NxPage { Name = Str(p["name"]) ?? "page_default", Title = Str(p["title"]) ?? "Page" }).ToList();
         if (pages.Count == 0) pages.Add(new NxPage { Name = "page_default", Title = form.Name });
+        form.VerticalPages = VerticalPages(root);
         var byId = new Dictionary<string, NxControl>(StringComparer.Ordinal);
         foreach (var row in Arr(root["rows"]).OfType<JsonObject>())
         {
@@ -36714,6 +36733,17 @@ public static class NacFormReader
         }
         form.Pages = pages.Where(p => p.Rows.Count > 0).ToList();
         if (form.Pages.Count == 0) form.Pages.Add(new NxPage { Name = "page_default", Title = form.Name });
+        // A form variable connected to a column (e.g. MaterialsJSON, built from controls that aren't bound to columns): saved
+        // with the item as a hidden calculated value on the last page (fix173; it was left out, and the values with it).
+        foreach (var v in Arr(root["variableContext"]?["variables"]).OfType<JsonObject>())
+        {
+            var col = Str(v["connectedVariableId"]) ?? Str(v["connectedTo"]) ?? Str(v["connectedColumn"]) ?? Str(v["columnName"]) ?? Str(v["column"]);
+            var fx = Str(v["formula"]?["raw"]) ?? Str(v["formula"]);
+            if (col is not { Length: > 0 } || fx is not { Length: > 0 } || form.Controls().Any(c => c.Column == col)) continue;
+            var name = Str(v["displayName"]) ?? Str(v["name"]) ?? col;
+            var hidden = new NxControl { Id = Str(v["id"]) ?? "var_" + col, Name = name, Title = name, Kind = NxControlKind.Calculated, Column = col, Formula = fx, Visible = false, Span = 12 };
+            form.Pages[^1].Rows.Add(new List<NxControl> { hidden });
+        }
         // Bound to a SharePoint list: its controls fill the list's columns (SharePoint internal names), and the form names its list.
         // (The list named in more ways than one: by its title or name, under settings, sharePointList, list or dataSource, or
         // only by its ID; a list's form named none of these became a start form, controls not bound to anything, fix167.)
@@ -36769,7 +36799,9 @@ public static class NacFormReader
                 ReadOnly = Bool(p["readOnly"]),
                 Visible = p["visible"] is null || Bool(p["visible"]),
                 Default = Str(p["defaultValue"]) is { Length: > 0 } d ? d : null,
-                Help = Str(p["helpText"]) is { Length: > 0 } h ? h : Str(p["tooltip"]) is { Length: > 0 } tt ? tt : null,
+                // Help text shows under the control, the tooltip as the (i) beside its title (fix173: they were one).
+                Help = Str(p["helpText"]) is { Length: > 0 } h ? h : Str(p["description"]) is { Length: > 0 } ds ? ds : Str(p["descriptionText"]) is { Length: > 0 } dt2 ? dt2 : null,
+                Tip = Str(p["tooltip"]) is { Length: > 0 } tt ? tt : Str(p["toolTip"]) is { Length: > 0 } tt2 ? tt2 : null,
                 MaxLength = p["maxLength"] is JsonValue ml && ml.TryGetValue<int>(out var m) ? m : null,
                 Span = Math.Clamp(span, 1, 12),
             };
@@ -36835,10 +36867,19 @@ public static class NacFormReader
                     ctl.Column = null;
                     break;
                 case NxControlKind.Section:
-                    ctl.Title = Plain(Str(p["headerText"]) ?? ctl.Title);
+                {
+                    // A group with no header text is a box of its own (Nintex shows no bar): its name isn't a title (fix173).
+                    var head = Plain(Str(p["headerText"]) ?? Str(p["header"]) ?? Str(p["groupTitle"]) ?? "");
+                    ctl.NoHeader = head.Length == 0 && !Bool(p["showHeader"]);
+                    ctl.Title = head.Length > 0 ? head : ctl.Title;
+                    foreach (var k in new[] { "collapsible", "isCollapsible", "allowCollapse", "canCollapse" })
+                        if (p[k] is JsonValue cv2) { ctl.Collapsible = Bool(cv2); break; }
+                    foreach (var k in new[] { "collapsed", "isCollapsed", "defaultCollapsed", "startCollapsed", "collapsedByDefault" })
+                        if (p[k] is JsonValue cv3) { ctl.Collapsed = Bool(cv3); break; }
                     foreach (var r in Arr(p["rows"]).OfType<JsonObject>()) { var inner = Row(r, form, byId); if (inner.Count > 0) ctl.Rows.Add(inner); }
                     ctl.Column = null;
                     break;
+                }
                 case NxControlKind.Repeating:
                 {
                     // Its rows are in templateForm, or (newer exports) only in templateFormJson, the same form as text.
@@ -38559,6 +38600,12 @@ public sealed class NxControl
     /// <summary>Choices shown as option buttons / check boxes instead of a drop-down.</summary>
     public bool Buttons { get; set; }
     public string? Help { get; set; }
+    /// <summary>Its tooltip (Nintex's (i) beside the title), apart from its help text shown under it (fix173).</summary>
+    public string? Tip { get; set; }
+    /// <summary>A group: its header bar shown (an untitled group is only a box), collapsible with its chevron, and collapsed when the form opens (fix173).</summary>
+    public bool NoHeader { get; set; }
+    public bool Collapsible { get; set; } = true;
+    public bool Collapsed { get; set; }
     public int? MaxLength { get; set; }
     /// <summary>A repeating section's minimum rows (its bin hides at that many; fix172).</summary>
     public int MinRows { get; set; }
@@ -38638,6 +38685,9 @@ public sealed class NxForm
     public string? List { get; set; }
     public string? ContentType { get; set; }
     public List<NxPage> Pages { get; set; } = new();
+    /// <summary>The pages one under another (Nintex's vertical pages: each page's number and title down the form, the page
+    /// open under its title) rather than steps across the top (fix173).</summary>
+    public bool VerticalPages { get; set; }
     /// <summary>The workflow its submission starts (a start form), by Nintex ID or name.</summary>
     public string? Workflow { get; set; }
     public string SubmitText { get; set; } = "Submit";
@@ -40949,6 +40999,8 @@ public sealed partial class PowerAppsYaml
             output.Notes.Insert(0, $"Dataverse tables: when the app first opens in Studio, add {string.Join(", ", dvt.Uses)} (Data › Add data › Dataverse; the tables script makes them). Its formulas use them by name and work once they're added.");
         foreach (var c in controls) foreach (var n in c.Notes) if (!output.Notes.Contains($"{c.Title}: {n}")) output.Notes.Add($"{c.Title}: {n}");
         output.Notes.AddRange(form.Notes.Where(n => !output.Notes.Contains(n)));
+        if (unbound > 0)
+            output.Notes.Add($"{unbound} control{(unbound == 1 ? " isn't" : "s aren't")} bound to a column of the list (in Nintex too): {(unbound == 1 ? "it's" : "they're")} in the form as cards bound to nothing, shown, checked and used by its rules and formulas as in Nintex, but not saved with the item themselves; a column a formula fills from them is.");
         var notConverted = controls.Count(c => c.Kind is NxControlKind.Unknown || c.Notes.Any(n => n.Contains("isn't converted", StringComparison.Ordinal)));
         output.Converted = controls.Count - notConverted;
         output.Status = notConverted == 0 ? (output.Notes.Count == 0 ? "full" : "changed") : output.Converted == 0 ? "none" : "partial";
@@ -40984,11 +41036,14 @@ public sealed partial class PowerAppsYaml
             new("lblTitle", Label, Props: TitleProps(("X", "0"), ("Y", "0"), ("Width", "Parent.Width"))),
         };
         var cards = new List<Y>();
+        foreach (var page in form.Pages) foreach (var row in page.Rows) foreach (var c in row) if (c.Kind == NxControlKind.Section) ScaleSpans(c.Rows, c.Span);
         for (var p = 0; p < form.Pages.Count; p++)
         {
             var page = form.Pages[p];
             var onPage = Paged ? $"{PageNow} = {p + 1}" : null;
-            // (The page's title is in the steps across the top: not again as a card in the form, fix168.)
+            // (The page's title is in the steps across the top: not again as a card in the form, fix168. Vertical pages: each
+            // page's title down the form, its fields under it while it's open, fix173.)
+            if (Vertical) cards.Add(PageHeadCard(p));
             foreach (var row in page.Rows) foreach (var c in row) cards.AddRange(CardsFor(c, onPage));
         }
         // As the form of its own: side-by-side fields of a repeating section's row may shrink to fit (else Studio's own
@@ -41020,12 +41075,12 @@ public sealed partial class PowerAppsYaml
             // The item: varItem, else the one named on the app's link (?ID=5; also when OnVisible wasn't copied), else a new one.
             ("Item", "With({pid: Value(Coalesce(Param(\"ID\"), Param(\"id\"), Param(\"Id\")))}, If(!IsBlank(varItem), varItem, !IsBlank(pid), LookUp(" + DataSource + ", " + KeyIs("pid") + "), Defaults(" + DataSource + ")))"),
             ("DefaultMode", "If(IsBlank(varItem) && IsBlank(Coalesce(Param(\"ID\"), Param(\"id\"), Param(\"Id\"))), FormMode.New, FormMode.Edit)"),
-            ("X", "0"), ("Y", Paged ? (60 + StepBarHeight).ToString(CultureInfo.InvariantCulture) : "60"), ("Width", "Parent.Width"), ("Height", Paged ? $"Parent.Height - {130 + StepBarHeight}" : "Parent.Height - 130"),
+            ("X", "0"), ("Y", Paged && !Vertical ? (60 + StepBarHeight).ToString(CultureInfo.InvariantCulture) : "60"), ("Width", "Parent.Width"), ("Height", Paged && !Vertical ? $"Parent.Height - {130 + StepBarHeight}" : "Parent.Height - 130"),
             ("OnSuccess", (savedAfter.Count > 0 ? $"Patch({DataSource}, Self.LastSubmit, {{{string.Join(", ", savedAfter.Select(x => $"{Quote(x.Column)}: {x.Value}"))}}}); " : "") + "Notify(\"Record saved successfully\", NotificationType.Success); Set(varItem, Self.LastSubmit); " + (Browse && !StaysAfterSave ? "ViewForm(Self); Back()" : "EditForm(Self)") + (Paged ? "; Set(varPage, 1)" : "")),
             // A save SharePoint refuses (a required column, a permission, the connector): its error said (fix170).
             ("OnFailure", "Notify(Coalesce(Self.Error, \"The record couldn't be saved.\"), NotificationType.Error)"),
         }, Children: cards));
-        if (Paged)
+        if (Paged && !Vertical)
         {
             var bar = StepBar();
             bar.Props.AddRange(new[] { ("X", "0"), ("Y", "60"), ("Width", "Parent.Width") });
@@ -41164,9 +41219,21 @@ public sealed partial class PowerAppsYaml
             case NxControlKind.Space: yield break;
             case NxControlKind.Section:
             {
-                var inner = And(outer, Visible(c));
-                yield return HeaderCard(c.Title, 12, ctl: c, outer: outer);
-                foreach (var row in c.Rows) foreach (var x in row) foreach (var y in CardsFor(x, inner)) yield return y;
+                // Nintex's group: its title on a grey bar, folded and opened with the chevron (Collapsible), its fields under it
+                // at their widths within it (a group of half the form: half-width fields, beside what's next to it). A group
+                // without a title is a box: its cards bordered (fix173: one bar per group, full width, nothing collapsible).
+                var gn = names[c];
+                var open = !c.NoHeader && c.Collapsible ? $"!Coalesce(varShut_{gn}, {(c.Collapsed ? "true" : "false")})" : null;
+                var inner = And(And(outer, Visible(c)), open);
+                if (!c.NoHeader) yield return GroupBar(c, outer, open);
+                foreach (var row in c.Rows)
+                    foreach (var x in row)
+                        foreach (var y in CardsFor(x, inner))
+                        {
+                            if (c.NoHeader && y.Control == Card && !y.Props.Any(p => p.Item1 == "BorderThickness"))
+                                y.Props.AddRange(new[] { ("BorderColor", "RGBA(200, 200, 200, 1)"), ("BorderThickness", "1") });
+                            yield return y;
+                        }
                 yield break;
             }
             case NxControlKind.Label when c.AddToList is { } addTo && (c.AddFields.Count > 0 || form.SiteUrl is { Length: > 0 }):
@@ -41216,7 +41283,11 @@ public sealed partial class PowerAppsYaml
         }
         if (c.Column is null)
         {
-            Note(c, "It isn't bound to a column, so it isn't converted in the list's form.");
+            // Not bound to a column (Nintex's checkboxes and quantities kept only in the form, or summed into a column by a
+            // formula): a card of its own in the form, its input as on a start form (its default, its rules setting it), shown,
+            // checked and used by rules and formulas as Nintex does; not saved with the item itself (fix173: these were left
+            // out, "It isn't bound to a column", and a page of them showed only its section titles).
+            foreach (var y in UnboundCard(c, outer)) yield return y;
             yield break;
         }
         var n = names[c];
@@ -41255,8 +41326,35 @@ public sealed partial class PowerAppsYaml
         if (And(outer, Visible(c)) is { } vis) props.Add(("Visible", vis));
         props.Add(("DisplayMode", ReadOnly(c) is { } ro ? $"If({ro}, DisplayMode.View, Parent.DisplayMode)" : "Parent.DisplayMode"));
         input.Props.AddRange(new[] { ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("DisplayMode", "Parent.DisplayMode") });
-        yield return new Y($"dc_{n}", Card, Variant: variant, IsLocked: false, Props: props, Children: CardKids(n, input, height - 30));
+        var four = CardKids(n, input, height - 30, c);
+        if (c.Help is { Length: > 0 }) props[props.FindIndex(p => p.Item1 == "Height")] = ("Height", (height + HelpHeight).ToString(CultureInfo.InvariantCulture));
+        yield return new Y($"dc_{n}", Card, Variant: variant, IsLocked: false, Props: props, Children: four);
     }
+
+    /// <summary>
+    /// A control not bound to a column, in a list's form: a card bound to nothing (DataField ""), its input as a start
+    /// form's (its default or the rule setting it), required as it is (the form won't submit without it), its value for
+    /// the rules and formulas that use it (a column a formula fills from it is saved). Not kept with the item: an item
+    /// opened again shows its defaults (fix173).
+    /// </summary>
+    IEnumerable<Y> UnboundCard(NxControl c, string? outer)
+    {
+        var n = names[c];
+        var (variant, input, update, height) = Input(c, Computed(c) ?? Default(c), list: false);
+        var props = new List<(string, string)>
+        {
+            ("DataField", "\"\""), ("DisplayName", Str(c.Title)), ("Required", Required(c) ?? "false"), ("Update", update),
+            ("Width", $"Parent.Width / 12 * {c.Span}"), ("Height", (height + (c.Help is { Length: > 0 } ? HelpHeight : 0)).ToString(CultureInfo.InvariantCulture)),
+        };
+        if (And(outer, Visible(c)) is { } vis) props.Add(("Visible", vis));
+        props.Add(("DisplayMode", ReadOnly(c) is { } ro ? $"If({ro}, DisplayMode.View, Parent.DisplayMode)" : c.ReadOnly ? "DisplayMode.View" : "Parent.DisplayMode"));
+        input.Props.AddRange(new[] { ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("DisplayMode", "Parent.DisplayMode") });
+        unbound++;
+        yield return new Y($"dc_{n}", Card, Variant: variant, IsLocked: false, Props: props, Children: CardKids(n, input, height - 30, c));
+    }
+
+    int unbound;
+    const int HelpHeight = 26;
 
     /// <summary>
     /// The list form's data cards and their four controls named as Power Apps Studio names them when it adds a list's
@@ -41313,7 +41411,23 @@ public sealed partial class PowerAppsYaml
     /// shown while editing), ErrorMessage (the card's error), DataCardValue (the input) and DataCardKey (the field's title).
     /// Written as star_/err_/inp_/key_ and named as Studio names them once the screen is made (StudioNames, fix171).
     /// </summary>
-    List<Y> CardKids(string n, Y input, int errorY) => new()
+    List<Y> CardKids(string n, Y input, int errorY, NxControl? c = null)
+    {
+        var kids = CardKids4(n, input, errorY + (c?.Help is { Length: > 0 } ? HelpHeight : 0));
+        // Nintex's help text under the control (italic, grey) and its tooltip as the (i) beside the title (fix173).
+        if (c?.Help is { Length: > 0 } help)
+            kids.Add(new Y($"help_{n}", Label, Props: new() { ("Text", Str(NacFormReader.Plain(help))), ("X", "30"), ("Y", errorY.ToString(CultureInfo.InvariantCulture)), ("Width", "Parent.Width - 60"),
+                ("Height", "24"), ("Size", "11"), ("Italic", "true"), ("Color", "RGBA(96, 94, 92, 1)") }));
+        if (c?.Tip is { Length: > 0 } tip)
+        {
+            var at = Math.Min(400, (int)Math.Ceiling(c.Title.Length * 8.6) + 14);
+            kids.Add(new Y($"tip_{n}", Icon, Props: new() { ("Icon", "Icon.Information"), ("Tooltip", Str(NacFormReader.Plain(tip))), ("X", $"Min(Parent.Width - 50, {30 + at})"), ("Y", "15"), ("Width", "20"), ("Height", "20"),
+                ("Color", "RGBA(50, 50, 50, 1)") }));
+        }
+        return kids;
+    }
+
+    List<Y> CardKids4(string n, Y input, int errorY) => new()
     {
         new($"star_{n}", Label, Props: new() { ("Text", "\"*\""), ("Visible", "And(Parent.Required, Parent.DisplayMode = DisplayMode.Edit)"), ("X", "14"), ("Y", "10"), ("Width", "16"), ("Height", "30"), ("Color", "RGBA(168, 0, 0, 1)"), ("FontWeight", "FontWeight.Semibold") }),
         new($"err_{n}", Label, Props: new() { ("Text", "Parent.Error"), ("Visible", "Parent.DisplayMode = DisplayMode.Edit"), ("X", "30"), ("Y", errorY.ToString(CultureInfo.InvariantCulture)), ("Width", "Parent.Width - 60"), ("Height", "24"), ("Color", "RGBA(168, 0, 0, 1)"), ("Size", "11") }),
@@ -41476,6 +41590,89 @@ public sealed partial class PowerAppsYaml
         return list;
     }
 
+    /// <summary>A group's title bar (Nintex's grey bar with its chevron): pressing it folds the group (varShut_…) or opens it.</summary>
+    Y GroupBar(NxControl c, string? outer, string? open)
+    {
+        var n = names[c];
+        var props = new List<(string, string)> { ("DataField", "\"\""), ("DisplayName", Str(c.Title)), ("Width", $"Parent.Width / 12 * {c.Span}"), ("Height", "56") };
+        if (And(outer, Visible(c)) is { } vis) props.Add(("Visible", vis));
+        var toggle = open is null ? null : $"Set(varShut_{n}, {open})";
+        var bar = new List<(string, string)>
+        {
+            ("Text", Str(c.Title)), ("X", "20"), ("Y", "8"), ("Width", "Parent.Width - 40"), ("Height", "42"), ("Size", "13"), ("FontWeight", "FontWeight.Semibold"),
+            ("Fill", "RGBA(237, 235, 233, 1)"), ("BorderColor", "RGBA(200, 200, 200, 1)"), ("BorderThickness", "1"), ("PaddingLeft", open is null ? "14" : "44"), ("Color", "RGBA(50, 50, 50, 1)"),
+        };
+        // (Pressed by its chevron: Studio's accessibility check has a label never pressed.)
+        var kids = new List<Y> { new($"hdr_{n}", Label, Props: bar) };
+        if (toggle is not null)
+            kids.Add(new Y($"chev_{n}", Icon, Props: new() { ("Icon", $"If({open}, Icon.ChevronDown, Icon.ChevronRight)"), ("OnSelect", toggle), ("X", "32"), ("Y", "19"), ("Width", "20"), ("Height", "20"), ("Color", "RGBA(50, 50, 50, 1)") }));
+        return new Y($"dc_{n}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: props, Children: kids);
+    }
+
+    /// <summary>A list form's fields inside a group take their share of the group's width (a field of half a half-width group: a quarter).</summary>
+    static void ScaleSpans(IEnumerable<List<NxControl>> rows, int span)
+    {
+        foreach (var row in rows)
+            foreach (var x in row)
+            {
+                if (span < 12) x.Span = Math.Clamp((int)Math.Round(span * x.Span / 12.0, MidpointRounding.AwayFromZero), 1, 12);
+                if (x.Kind == NxControlKind.Section) ScaleSpans(x.Rows, x.Span);
+            }
+    }
+
+    /// <summary>
+    /// A page's title in Nintex's vertical pages: its number in a circle (ticked once passed, the app's colour while open) and
+    /// its title, on grey while open; pressing it opens the page. The page's fields follow it, shown while it's open (fix173).
+    /// </summary>
+    (Y No, Y Title) PageHead(int p)
+    {
+        var k = (p + 1).ToString(CultureInfo.InvariantCulture);
+        var no = new Y($"stepNo{k}", Button, Props: new()
+        {
+            ("Text", $"If({PageNow} > {k}, \"✓\", \"{k}\")"), ("OnSelect", $"Set(varPage, {k})"),
+            ("Width", "34"), ("Height", "34"), ("Size", "12"), ("FontWeight", "FontWeight.Semibold"),
+            ("RadiusTopLeft", "17"), ("RadiusTopRight", "17"), ("RadiusBottomLeft", "17"), ("RadiusBottomRight", "17"),
+            ("Fill", $"If({PageNow} = {k}, {TitleFill}, {PageNow} > {k}, RGBA(50, 50, 50, 1), RGBA(255, 255, 255, 1))"),
+            ("Color", $"If({PageNow} >= {k}, RGBA(255, 255, 255, 1), RGBA(90, 90, 90, 1))"),
+            ("HoverFill", $"If({PageNow} = {k}, {TitleFill}, RGBA(230, 230, 230, 1))"), ("HoverColor", $"If({PageNow} = {k}, RGBA(255, 255, 255, 1), RGBA(50, 50, 50, 1))"),
+            ("BorderColor", "RGBA(150, 150, 150, 1)"), ("BorderThickness", $"If({PageNow} < {k}, 1, 0)"), ("PaddingLeft", "0"), ("PaddingRight", "0"),
+        });
+        var title = new Y($"stepTitle{k}", Label, Props: new()
+        {
+            ("Text", Str(form.Pages[p].Title)), ("Height", "34"), ("Size", "14"),
+            ("FontWeight", $"If({PageNow} = {k}, FontWeight.Semibold, FontWeight.Normal)"), ("Color", "RGBA(50, 50, 50, 1)"),
+        });
+        return (no, title);
+    }
+
+    /// <summary>The list form's card of a vertical page's title, the width of the form.</summary>
+    Y PageHeadCard(int p)
+    {
+        var (no, title) = PageHead(p);
+        var k = (p + 1).ToString(CultureInfo.InvariantCulture);
+        no.Props.AddRange(new[] { ("X", "24"), ("Y", "12") });
+        title.Props.AddRange(new[] { ("X", "72"), ("Y", "12"), ("Width", "Parent.Width - 100") });
+        return new Y($"step{k}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: new()
+        {
+            ("DataField", "\"\""), ("DisplayName", Str(form.Pages[p].Title)), ("Width", "Parent.Width"), ("Height", "58"),
+            ("Fill", $"If({PageNow} = {k}, RGBA(237, 237, 237, 1), RGBA(0, 0, 0, 0))"),
+        }, Children: new() { no, title });
+    }
+
+    /// <summary>The start form's row of a vertical page's title.</summary>
+    Y PageHeadRow(int p)
+    {
+        var (no, title) = PageHead(p);
+        var k = (p + 1).ToString(CultureInfo.InvariantCulture);
+        no.Props.Add(("AlignInContainer", "AlignInContainer.Center"));
+        title.Props.Add(("FillPortions", "1"));
+        return new Y($"step{k}", Container, Variant: "AutoLayout", Props: new()
+        {
+            ("LayoutDirection", "LayoutDirection.Horizontal"), ("LayoutGap", "14"), ("PaddingLeft", "20"), ("PaddingTop", "11"), ("Height", "58"),
+            ("Fill", $"If({PageNow} = {k}, RGBA(237, 237, 237, 1), RGBA(0, 0, 0, 0))"),
+        }, Children: new() { no, title }) { Height = 58 };
+    }
+
     Y HeaderCard(string text, int span, bool html = false, NxControl? ctl = null, string? outer = null)
     {
         var n = ctl is not null ? names[ctl] : Unique(new NxControl { Name = "Header " + text });
@@ -41552,6 +41749,9 @@ public sealed partial class PowerAppsYaml
     /// <summary>Nintex's repeating section XML: one row (an Item element; inner sections' XML is escaped text inside it, so it doesn't end the row).</summary>
     /// <summary>The page shown: varPage, or the first page before anything has set it (Studio while editing).</summary>
     const string PageNow = "Coalesce(varPage, 1)";
+
+    /// <summary>Nintex's vertical pages (each page's title down the form) rather than its steps across the top.</summary>
+    bool Vertical => Paged && form.VerticalPages;
     /// <summary>
     /// The rows (Item elements) in Nintex's XML: the text split at each "&lt;/Item&gt;", each part that holds an "&lt;Item&gt;" a row
     /// (Value). Text functions, not regular expressions: Studio checks a pasted screen's every pattern, and a big form's
@@ -41601,12 +41801,13 @@ public sealed partial class PowerAppsYaml
         };
         // Several pages: Nintex's steps across the top (each page's number and title; the page shown, the ones done), not a
         // "Page 2 of 4" line (fix168).
-        if (Paged) rows.Add(StepBar());
+        if (Paged && !Vertical) rows.Add(StepBar());
         for (var p = 0; p < form.Pages.Count; p++)
         {
             var page = form.Pages[p];
             var inner = page.Rows.Select(RowOf).OfType<Y>().ToList();
             if (!Paged) { rows.AddRange(inner); continue; }
+            if (Vertical) rows.Add(PageHeadRow(p));
             var h = inner.Sum(y => y.Height) + 8 * inner.Count + 10;
             rows.Add(new Y($"pg_{Unique(new NxControl { Name = "Page" + (p + 1) })}", Container, Variant: "AutoLayout", Props: new()
             {
@@ -41828,7 +42029,7 @@ public sealed partial class PowerAppsYaml
             new($"key_{n}", Label, Props: new() { ("Text", Str(c.Title) + (req is "true" ? " & \" *\"" : req is not null ? $" & If({req}, \" *\", \"\")" : "")), ("Height", "30"), ("FontWeight", "FontWeight.Semibold") }),
             input,
         };
-        if (c.Help is { Length: > 0 } help) children.Add(new($"help_{n}", Label, Props: new() { ("Text", Str(help)), ("Height", "24"), ("Size", "11"), ("Color", "RGBA(96, 94, 92, 1)") }));
+        if ((c.Help ?? c.Tip) is { Length: > 0 } help) children.Add(new($"help_{n}", Label, Props: new() { ("Text", Str(help)), ("Height", "24"), ("Size", "11"), ("Italic", "true"), ("Color", "RGBA(96, 94, 92, 1)") }));
         return new Y($"cell_{n}", Container, Variant: "AutoLayout", Props: CellProps(c, height), Children: children) { Height = height };
     }
 
@@ -42608,7 +42809,9 @@ public sealed partial class PowerAppsYaml
         if (c.VisibleWhen is null) return null;
         var t = Translate(c.VisibleWhen, self: c);
         if (t is null) { Note(c, "Its show/hide rule couldn't be translated to Power Fx: it's always shown. Set its Visible in Studio."); return c.Visible ? null : "false"; }
-        return c.Visible ? t : "false";
+        // Hidden until a rule shows it (Nintex's "visible" off, a rule "show when …"): the rule decides. (It stayed hidden
+        // whatever the rule said, fix173: a contractor's end date, a quantity under its ticked checkbox never appeared.)
+        return t;
     }
 
     string? ReadOnly(NxControl c)
