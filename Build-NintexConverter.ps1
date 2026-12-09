@@ -1260,8 +1260,32 @@ public sealed class Converter
         if (target?.ListName is { Length: > 0 } list)
             foreach (var i in inv.Items.Where(i => string.IsNullOrEmpty(i.List)
                          && (!i.Made.Contains("Automation Cloud", StringComparison.OrdinalIgnoreCase) || i.Kind == NxKind.Form && string.IsNullOrEmpty(i.Starts)))) i.List = list;
+        // Each list form's list: its columns read from SharePoint with the signed-in account when no columns file came with
+        // the exports, so the form is bound to the list's real columns (fix182: items opened with "Could not find field").
+        if (FetchColumns is { } fetch)
+            foreach (var (site, listName) in inv.Items.Where(i => i.Kind == NxKind.Form && !string.IsNullOrEmpty(i.List))
+                         .Select(i => ((i.SiteUrl is { Length: > 0 } su ? su : target?.SiteUrl ?? "").TrimEnd('/'), i.List!)).Distinct().ToList())
+            {
+                if (inv.ListColumns.ContainsKey(listName)) continue;
+                if (site.Length == 0) { inv.Notes.Add($"The columns of the list “{listName}” weren't read from SharePoint: no site is given (Target › SharePoint site). Its forms are bound by the names in the export; give the site, or add the file Export-ListColumns.ps1 writes."); continue; }
+                var key = site + "|" + listName;
+                (byte[]? Json, string? Why) got;
+                lock (ColumnsCache)
+                    got = ColumnsCache.TryGetValue(key, out var cached) && cached.At > DateTime.UtcNow.AddMinutes(-10) ? (cached.Json, cached.Why) : default;
+                if (got.Json is null && got.Why is null)
+                {
+                    got = fetch(site, listName);
+                    lock (ColumnsCache) ColumnsCache[key] = (got.Json, got.Why, DateTime.UtcNow);
+                }
+                if (got.Json is { } json) NxPackages.Add(inv, $"{listName} columns (read from SharePoint).json", json);
+                else inv.Notes.Add($"The columns of the list “{listName}” couldn't be read from SharePoint ({got.Why}). Its forms are bound by the names in the export: if an item opens with “Could not find field”, add the file Export-ListColumns.ps1 writes to the exports and convert again.");
+            }
         return inv;
     }
+
+    /// <summary>Reads a list's columns from SharePoint (site, list → the columns file's JSON, or why not); set at start-up (fix182).</summary>
+    public static Func<string, string, (byte[]? Json, string? Why)>? FetchColumns { get; set; }
+    static readonly Dictionary<string, (byte[]? Json, string? Why, DateTime At)> ColumnsCache = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>the conversion engine's conversion options from the request's rules, target and solution.</summary>
     public static NxConvertOptions Options(NxInventory inv, Rules? rules, Target? target, SolutionChoice? solution)
@@ -2321,6 +2345,60 @@ public sealed class PowerPlatform
         }).Where(x => x.id is not null).ToList();
     }
 
+    // ------------------------------------------------------------------ a list's columns (fix182)
+
+    /// <summary>
+    /// A SharePoint list's columns read with the signed-in account (its internal names, types, choices, rich text), as
+    /// Export-ListColumns.ps1 writes them, so a form is bound to the list's real columns without running the script: a
+    /// form whose column names or kinds differ from the list's opened its items with "Could not find field" and "JSON
+    /// parsing error". Null with the reason when it can't be read.
+    /// </summary>
+    public async Task<(byte[]? Json, string? Why)> ListColumns(string siteUrl, string list)
+    {
+        if (!Uri.TryCreate(siteUrl.TrimEnd('/'), UriKind.Absolute, out var site) || site.Scheme != "https" || !site.Host.EndsWith(".sharepoint.com", StringComparison.OrdinalIgnoreCase)
+            && !site.Host.EndsWith(".sharepoint.us", StringComparison.OrdinalIgnoreCase) && !site.Host.EndsWith(".sharepoint-mil.us", StringComparison.OrdinalIgnoreCase))
+            return (null, "the site isn't a SharePoint Online address");
+        string token;
+        try
+        {
+            var app = await App();
+            _account ??= (await app.GetAccountsAsync()).FirstOrDefault();
+            if (_account is null) return (null, "sign in at the top of the window first");
+            token = await Token([site.GetLeftPart(UriPartial.Authority) + "/.default"]);
+        }
+        catch (Exception e) { return (null, Friendly(e)); }
+        var url = $"{site.AbsoluteUri.TrimEnd('/')}/_api/web/lists/getbytitle('{Uri.EscapeDataString(list.Replace("'", "''"))}')/fields?$filter=Hidden%20eq%20false&$select=InternalName,EntityPropertyName,StaticName,Title,TypeAsString,Required,ReadOnlyField,RichText,Choices&$top=500";
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json") { Parameters = { new NameValueHeaderValue("odata", "nometadata") } });
+        try
+        {
+            using var res = await Http.SendAsync(req);
+            var text = await res.Content.ReadAsStringAsync();
+            if (!res.IsSuccessStatusCode)
+                return (null, res.StatusCode switch
+                {
+                    System.Net.HttpStatusCode.NotFound => $"SharePoint has no list “{list}” on {site.AbsoluteUri}",
+                    System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden => "your account can't read that list (or the sign-in app may not read SharePoint in your organization)",
+                    _ => $"SharePoint answered {(int)res.StatusCode}",
+                });
+            var fields = JsonNode.Parse(text)?["value"]?.AsArray() ?? new JsonArray();
+            var outFields = new JsonArray();
+            foreach (var f in fields.OfType<JsonObject>())
+                outFields.Add(new JsonObject
+                {
+                    ["InternalName"] = f["InternalName"]?.DeepClone(), ["EntityPropertyName"] = f["EntityPropertyName"]?.DeepClone(), ["StaticName"] = f["StaticName"]?.DeepClone(),
+                    ["Title"] = f["Title"]?.DeepClone(), ["TypeAsString"] = f["TypeAsString"]?.DeepClone(), ["Required"] = f["Required"]?.DeepClone(),
+                    ["ReadOnly"] = f["ReadOnlyField"]?.DeepClone(), ["RichText"] = f["RichText"]?.DeepClone(),
+                    ["Choices"] = f["Choices"] is JsonArray ca ? ca.DeepClone() : f["Choices"]?["results"] is JsonArray cr ? cr.DeepClone() : new JsonArray(),
+                });
+            if (outFields.Count == 0) return (null, "SharePoint listed no columns");
+            var doc = new JsonObject { ["list"] = list, ["site"] = site.AbsoluteUri, ["fields"] = outFields };
+            return (Encoding.UTF8.GetBytes(doc.ToJsonString()), null);
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException) { return (null, "SharePoint couldn't be reached (" + e.Message + ")"); }
+    }
+
     // ------------------------------------------------------------------ http
 
     static async Task<JsonNode> Get(string url, string token)
@@ -2404,6 +2482,8 @@ public static class Program
         var url = app.Urls.First();
         var startUrl = url + "/?k=" + Key;
         var pp = app.Services.GetRequiredService<PowerPlatform>();
+        // A list form's columns read from SharePoint with the signed-in account (fix182).
+        Converter.FetchColumns = (site, list) => pp.ListColumns(site, list).GetAwaiter().GetResult();
 
 #if WINDOWS
         if (!browser)
@@ -36732,6 +36812,55 @@ public static class NacFormReader
             }
         }
         foreach (var p in places) Walk(p, 0);
+        // Its buttons' look (colours, border, corners, font, hover), for buttons that don't set their own (fix182).
+        var leaves = new List<(string, JsonValue)>();
+        void Leaves(JsonNode? n, string path, int depth)
+        {
+            if (n is not JsonObject o || depth > 5) return;
+            foreach (var (k, v) in o)
+                if (v is JsonValue jv) leaves.Add((path + k, jv));
+                else Leaves(v, path + k + ".", depth + 1);
+        }
+        foreach (var p in places.Distinct()) Leaves(p, "", 0);
+        Styles(leaves.Where(x => x.Item1.Contains("button", StringComparison.OrdinalIgnoreCase)), form.ButtonStyle);
+    }
+
+    /// <summary>
+    /// A look's settings as Power Apps sets them: Fill, Color, BorderColor, BorderThickness, Radius, Size (points), Font,
+    /// HoverFill, HoverColor, Width, Height. Keys as Nintex's style panel names them (backgroundColor, fontColor,
+    /// borderRadius, fontSize "14px", hover…), CSS values read (fix182: buttons kept Power Apps' own look).
+    /// </summary>
+    internal static void Styles(IEnumerable<(string Key, JsonValue Value)> settings, Dictionary<string, string> into)
+    {
+        static string? Px(string v) => Regex.Match(v, @"^\s*(\d+(?:\.\d+)?)\s*(px|pt|em|rem)?\s*$", RegexOptions.IgnoreCase) is { Success: true } m
+            ? (m.Groups[2].Value.ToLowerInvariant() switch { "pt" => double.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) / 0.75, "em" or "rem" => double.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) * 16, _ => double.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) })
+                .ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) : null;
+        foreach (var (key, value) in settings)
+        {
+            var v = Str(value) ?? "";
+            if (v.Length == 0) continue;
+            var k = key.ToLowerInvariant();
+            var last = k.Contains('.') ? k[(k.LastIndexOf('.') + 1)..] : k;
+            var color = Color(v);
+            var hover = k.Contains("hover");
+            void Put(string what, string? val) { if (val is not null && !into.ContainsKey(what)) into[what] = val; }
+            if (color is not null)
+            {
+                if (hover) Put(last.Contains("back") || last.Contains("fill") || last.Contains("bg") ? "HoverFill" : last.Contains("border") ? "HoverBorderColor" : "HoverColor", color);
+                else if (last.Contains("border")) Put("BorderColor", color);
+                else if (last.Contains("back") || last.Contains("fill") || last.Contains("bg")) Put("Fill", color);
+                else if (last.Contains("color") || last.Contains("text") || last.Contains("font")) Put("Color", color);
+                continue;
+            }
+            if (hover) continue;
+            if (last.Contains("radius")) Put("Radius", Px(v));
+            else if (last.Contains("border") && (last.Contains("width") || last.Contains("thickness") || last.Contains("size"))) Put("BorderThickness", Px(v));
+            else if (last.Contains("font") && last.Contains("family") || last == "font") Put("Font", v.Split(',')[0].Trim().Trim('"', '\''));
+            else if ((last.Contains("font") || last.Contains("text")) && last.Contains("size")) Put("Size", Px(v) is { } fs ? (double.Parse(fs, System.Globalization.CultureInfo.InvariantCulture) * 0.75).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) : null);
+            else if ((last.Contains("font") && last.Contains("weight") || last == "bold") && (v.Equals("bold", StringComparison.OrdinalIgnoreCase) || v == "true" || int.TryParse(v, out var fw) && fw >= 600)) Put("Bold", "true");
+            else if (last is "width" or "buttonwidth") Put("Width", Px(v));
+            else if (last is "height" or "buttonheight") Put("Height", Px(v));
+        }
     }
 
     /// <summary>A CSS colour (#rgb, #rrggbb, #rrggbbaa, rgb(), rgba()) as Power Fx RGBA; null when it isn't one.</summary>
@@ -36776,7 +36905,12 @@ public static class NacFormReader
         // Form variables (a name for a formula, e.g. a repeating section's total): written out where rules and labels use them.
         vars.Clear();
         foreach (var v in Arr(root["variableContext"]?["variables"]).OfType<JsonObject>())
-            if (Str(v["displayName"]) is { Length: > 0 } vn && (Str(v["formula"]?["raw"]) ?? Str(v["formula"])) is { Length: > 0 } vf) vars[vn] = vf;
+            if (Str(v["displayName"]) is { Length: > 0 } vn && RawOf(v["formula"]) is { Length: > 0 } vf)
+            {
+                vars[vn] = vf;
+                // (By its ID too: a rule names a variable by variableId, fix184.)
+                foreach (var key in new[] { Str(v["id"]), Str(v["variableId"]), Str(v["name"]) }) if (key is { Length: > 0 } && !vars.ContainsKey(key)) vars[key] = vf;
+            }
         form.Name = Str(root["name"]) is { Length: > 0 } n ? n : Path.GetFileNameWithoutExtension(fileName ?? "Form");
         var pages = Arr(root["pageSettings"]?["pages"]).OfType<JsonObject>().Select(p => new NxPage { Name = Str(p["name"]) ?? "page_default", Title = Str(p["title"]) ?? "Page" }).ToList();
         if (pages.Count == 0) pages.Add(new NxPage { Name = "page_default", Title = form.Name });
@@ -36815,10 +36949,10 @@ public static class NacFormReader
         foreach (var v in Arr(root["variableContext"]?["variables"]).OfType<JsonObject>())
         {
             var col = Str(v["connectedVariableId"]) ?? Str(v["connectedTo"]) ?? Str(v["connectedColumn"]) ?? Str(v["columnName"]) ?? Str(v["column"]);
-            var fx = Str(v["formula"]?["raw"]) ?? Str(v["formula"]);
+            var fx = RawOf(v["formula"]);
             if (col is not { Length: > 0 } || fx is not { Length: > 0 } || form.Controls().Any(c => c.Column == col)) continue;
             var name = Str(v["displayName"]) ?? Str(v["name"]) ?? col;
-            var hidden = new NxControl { Id = Str(v["id"]) ?? "var_" + col, Name = name, Title = name, Kind = NxControlKind.Calculated, Column = col, Formula = fx, Visible = false, Span = 12 };
+            var hidden = new NxControl { Id = Str(v["id"]) ?? "var_" + col, Name = name, Title = name, Kind = NxControlKind.Calculated, Column = col, Formula = Inline(fx), Visible = false, Span = 12 };
             form.Pages[^1].Rows.Add(new List<NxControl> { hidden });
         }
         // Bound to a SharePoint list: its controls fill the list's columns (SharePoint internal names), and the form names its list.
@@ -36885,7 +37019,7 @@ public static class NacFormReader
                 // Help text shows under the control, the tooltip as the (i) beside its title (fix173: they were one).
                 Help = Str(p["helpText"]) is { Length: > 0 } h ? h : Str(p["description"]) is { Length: > 0 } ds ? ds : Str(p["descriptionText"]) is { Length: > 0 } dt2 ? dt2 : null,
                 Tip = Str(p["tooltip"]) is { Length: > 0 } tt ? tt : Str(p["toolTip"]) is { Length: > 0 } tt2 ? tt2 : null,
-                MaxLength = p["maxLength"] is JsonValue ml && ml.TryGetValue<int>(out var m) ? m : null,
+                MaxLength = p["maxLength"] is JsonValue ml && (ml.TryGetValue<int>(out var m) || int.TryParse(Str(ml), out m)) && m > 0 ? m : null,
                 Span = Math.Clamp(span, 1, 12),
             };
             if (ctl.Title.Length == 0) ctl.Title = ctl.Name;
@@ -36949,6 +37083,19 @@ public static class NacFormReader
                     ctl.MaxPicks = Int(p["maxValue"]) ?? Int(p["maxSelections"]) ?? Int(p["maximumSelections"]) ?? Int(p["max"]);
                 }
             }
+            // A pattern and a fewest letters Nintex checked (fix184: dropped without a word): Submit checks them with Nintex's message.
+            if (ctl.Kind is NxControlKind.Text or NxControlKind.MultiLine or NxControlKind.Email)
+            {
+                var pattern = new[] { "regularExpression", "regex", "pattern", "validationPattern", "regexPattern" }.Select(k => Str(p[k])).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+                var me = $"[Form].[{ctl.Id}]";
+                if (pattern is not null)
+                    ctl.Invalid.Add(($"not(isNullOrEmpty({me})) && not(isMatch({me}, \"{pattern.Replace("\\", "\\\\").Replace("\"", "\\\"")}\"))", Str(p["regexErrorMessage"]) ?? Str(p["validationMessage"]) ?? Str(p["patternErrorMessage"]) ?? $"{ctl.Title}: enter it in the expected format"));
+                if ((p["minLength"] is JsonValue mlv && (mlv.TryGetValue<int>(out var minl) || int.TryParse(Str(mlv), out minl)) && minl > 0))
+                    ctl.Invalid.Add(($"not(isNullOrEmpty({me})) && length({me}) < {minl}", $"{ctl.Title}: enter at least {minl} characters"));
+            }
+            // Its grey text before anything is typed or picked, and whether a drop-down takes typing to search (fix182).
+            ctl.Placeholder ??= new[] { "placeholder", "placeholderText", "placeHolder", "hintText", "watermark", "emptyText" }.Select(k => Str(p[k])).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+            ctl.Searchable = Bool(p["searchable"]) || Bool(p["isSearchable"]) || Bool(p["enableSearch"]) || Bool(p["allowSearch"]);
             if (ctl.Kind is NxControlKind.MultiLine or NxControlKind.RichText)
                 ctl.Lines = Int(p["rows"]) is { } rl && p["rows"] is not JsonArray ? rl : Int(p["numberOfLines"]) ?? Int(p["lines"]) ?? Int(p["visibleLines"]) ?? 0;
             if (ctl.Kind == NxControlKind.Text && ((Str(p["validationType"]) ?? Str(p["format"]) ?? Str(p["inputType"]) ?? "").ToLowerInvariant() is "phone" or "tel" or "telephone" or "phonenumber"))
@@ -36993,7 +37140,8 @@ public static class NacFormReader
             {
                 case NxControlKind.Choice:
                 case NxControlKind.MultiChoice:
-                    ctl.Choices = (Str(p["items"]) ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    // (Items as a list too, each text or {value, label}: fix184, a JSON array gave no choices.)
+                    ctl.Choices = (p["items"] is JsonArray ia ? string.Join("\n", ia.Select(x => x is JsonObject xo ? Str(xo["value"]) ?? Str(xo["label"]) ?? Str(xo["text"]) : Str(x)).Where(x => x is not null)) : Str(p["items"]) ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                         .Select(x => x.Split('|')[0].Trim()).Where(x => x.Length > 0 && !x.Equals("Select...", StringComparison.OrdinalIgnoreCase)).ToList();
                 {
                     // Shown as Nintex shows it: checkboxes, option buttons or a drop-down (fix176: every choice became a
@@ -37025,11 +37173,11 @@ public static class NacFormReader
                     }
                     ctl.Inline = inline ?? (ctl.Kind == NxControlKind.MultiChoice && ctl.Buttons);
                 }
-                    ctl.Multi = ctl.Kind == NxControlKind.MultiChoice;
+                    ctl.Multi = ctl.Kind == NxControlKind.MultiChoice || ctl.Terms && ctl.Multi;   // (managed metadata of several stays so: fix184)
                     if (ctl.Default is "Select...") ctl.Default = null;
                     break;
                 case NxControlKind.Person:
-                    ctl.Multi = p["maxValue"] is JsonValue mv && mv.TryGetValue<int>(out var max) && max > 1;
+                    ctl.Multi = p["maxValue"] is JsonValue mv && (mv.TryGetValue<int>(out var max) || int.TryParse(Str(mv), out max)) && max > 1 || Bool(p["allowMultiple"]) || Bool(p["allowMultipleValues"]);   // ("10" as text too: fix184)
                     break;
                 case NxControlKind.Lookup:
                     ctl.LookupSite = Str(p["sourceSite"]);
@@ -37043,7 +37191,11 @@ public static class NacFormReader
                     ctl.IsButton = true;
                     ctl.Html = Str(p["text"]) ?? Str(p["buttonText"]) ?? Str(p["label"]) ?? Str(p["title"]) ?? ctl.Name;
                     ctl.Title = Plain(ctl.Html);
-                    ctl.LinkUrl = Flat(p).Select(x => Str(x.Value) ?? "").FirstOrDefault(v => v.StartsWith("http", StringComparison.OrdinalIgnoreCase) || v.StartsWith("/sites/", StringComparison.OrdinalIgnoreCase));
+                    // Its page: a url, link or href setting (fix184: an icon's address was taken as the page).
+                    ctl.LinkUrl = Flat(p).Where(x => Regex.IsMatch(x.Key, @"(^|\.)(url|link|href|linkurl|navigateurl|target(url)?|address|redirect(url)?)$", RegexOptions.IgnoreCase) && !x.Key.Contains("icon", StringComparison.OrdinalIgnoreCase) && !x.Key.Contains("image", StringComparison.OrdinalIgnoreCase))
+                        .Select(x => Str(x.Value) ?? "").FirstOrDefault(v => v.StartsWith("http", StringComparison.OrdinalIgnoreCase) || v.StartsWith("/sites/", StringComparison.OrdinalIgnoreCase) || v.StartsWith("/teams/", StringComparison.OrdinalIgnoreCase));
+                    // Its own look as Nintex styles it (colours, border, corners, font, size, hover: fix182).
+                    Styles(Flat(p).Where(x => !x.Key.Contains("url", StringComparison.OrdinalIgnoreCase)), ctl.Style);
                     ctl.Column = null;
                     break;
                 }
@@ -37059,7 +37211,12 @@ public static class NacFormReader
                         var lk = k.ToLowerInvariant(); var sv = Str(v) ?? "";
                         if (ctl.ImageUrl is null && (sv.StartsWith("http", StringComparison.OrdinalIgnoreCase) || sv.StartsWith("/sites/", StringComparison.OrdinalIgnoreCase) || sv.StartsWith("data:image", StringComparison.OrdinalIgnoreCase))
                             && (lk.Contains("url") || lk.Contains("src") || lk.Contains("source") || lk.Contains("image") || lk.Contains("link") || lk.Contains("path"))) ctl.ImageUrl = sv;
-                        else if (lk.EndsWith("height") && int.TryParse(Regex.Replace(sv, "[^0-9]", ""), out var ih) && ih is > 10 and < 2000) ctl.ImageHeight = ih;
+                        else if (lk.EndsWith("height") && !sv.Contains('%') && int.TryParse(Regex.Replace(sv.Split('.')[0], "[^0-9]", ""), out var ih) && ih is > 10 and < 2000) ctl.ImageHeight = ih;
+                        // Its width (pixels or a share of the cell) and where it sits (fix182: a logo filled the form's width).
+                        else if (lk.EndsWith("width") && !lk.Contains("border") && Regex.Match(sv, @"^\s*(\d+(?:\.\d+)?)\s*(px|%)?\s*$") is { Success: true } wm)
+                            ctl.ImageWidth = wm.Groups[2].Value == "%" ? wm.Groups[1].Value + "%" : wm.Groups[1].Value.Split('.')[0];
+                        else if ((lk.Contains("align") || lk.Contains("position") || lk.Contains("justify")) && sv.ToLowerInvariant() is var al && (al.Contains("left") || al.Contains("center") || al.Contains("centre") || al.Contains("right") || al is "start" or "end" or "middle"))
+                            ctl.ImageAlign = al.Contains("right") || al == "end" ? "right" : al.Contains("left") || al == "start" ? "left" : "center";
                     }
                     if ((Str(p["altText"]) ?? Str(p["alternativeText"]) ?? Str(p["alt"])) is { Length: > 0 } alt) ctl.Title = alt;
                     ctl.Column = null;
@@ -37111,7 +37268,7 @@ public static class NacFormReader
                     break;
                 }
                 case NxControlKind.Calculated:
-                    if ((Str(p["formula"]?["raw"]) ?? Str(p["formula"])) is { } f) ctl.Formula = f;
+                    if (RawOf(p["formula"]) is { } f) ctl.Formula = Inline(f);   // (form variables written out: fix184)
                     break;
                 case NxControlKind.Signature:
                     ctl.Notes.Add("A signature becomes a pen input; Nintex's signature is kept as an image, the pen input's too (save it to an image column or a file).");
@@ -37132,7 +37289,7 @@ public static class NacFormReader
     /// <summary>A formula with the form variables it names ([Form].[Var]) written out, as Nintex works them out (a few levels deep).</summary>
     static string Inline(string f)
     {
-        for (var depth = 0; depth < 5 && vars.Count > 0; depth++)
+        for (var depth = 0; depth < 25 && vars.Count > 0; depth++)   // (fix184: chains of more than 5 variables stayed unexpanded)
         {
             var next = System.Text.RegularExpressions.Regex.Replace(f, @"\[Form\]\.\[([^\]]+)\](?!\.\[)", m => vars.TryGetValue(m.Groups[1].Value, out var raw) ? "(" + raw + ")" : m.Value);
             if (next == f) break;
@@ -37145,16 +37302,47 @@ public static class NacFormReader
     /// A label's inserted values ({{context.{"displayName":"X",…}}}: a form variable or a field) as {{fx:formula}}, the Nintex
     /// formula the app shows there (PowerAppsYaml writes it into the label's HtmlText).
     /// </summary>
-    static string Pills(string html) => System.Text.RegularExpressions.Regex.Replace(html, @"\{\{(?<ctx>[\w]+)\.(?<json>\{.*?\})\}\}", m =>
+    static string Pills(string html)
     {
-        try
+        // {{ctx.{json}}}, the JSON's braces matched (an object inside it too: fix184), a context value (Current user, Current
+        // date) as [Context], anything else as the form's field or variable.
+        var sb = new System.Text.StringBuilder();
+        var i = 0;
+        while (i < html.Length)
         {
-            var j = JsonNode.Parse(System.Net.WebUtility.HtmlDecode(m.Groups["json"].Value)) as JsonObject;
-            if (Str(j?["displayName"]) is not { Length: > 0 } dn) return m.Value;
-            return "{{fx:" + Inline($"[Form].[{dn}]") + "}}";
+            var m = System.Text.RegularExpressions.Regex.Match(html[i..], @"^\{\{(?<ctx>\w+)\.\{");
+            if (!m.Success) { sb.Append(html[i++]); continue; }
+            var start = i + m.Length - 1;
+            int depth = 0, j = start;
+            var inStr = false;
+            for (; j < html.Length; j++)
+            {
+                var ch = html[j];
+                if (ch == '"' && html[j - 1] != '\\') inStr = !inStr;
+                if (inStr) continue;
+                if (ch == '{') depth++;
+                else if (ch == '}' && --depth == 0) break;
+            }
+            if (j >= html.Length - 2 || html[j + 1] != '}' || html[j + 2] != '}') { sb.Append(html[i++]); continue; }
+            var json = html[start..(j + 1)];
+            string? fx = null;
+            try
+            {
+                if (JsonNode.Parse(System.Net.WebUtility.HtmlDecode(json)) is JsonObject jo && Str(jo["displayName"]) is { Length: > 0 } dn)
+                {
+                    var parts = dn.Split(new[] { '>', '/' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    fx = m.Groups["ctx"].Value.Equals("context", StringComparison.OrdinalIgnoreCase) && parts[0].StartsWith("Current", StringComparison.OrdinalIgnoreCase) && !vars.ContainsKey(dn)
+                        ? "[Context]." + string.Join(".", parts.Select(x => $"[{x}]"))
+                        : Inline($"[Form].[{dn}]");
+                }
+            }
+            catch (JsonException) { }
+            if (fx is null) { sb.Append(html[i..(j + 3)]); i = j + 3; continue; }
+            sb.Append("{{fx:").Append(fx).Append("}}");
+            i = j + 3;
         }
-        catch (JsonException) { return m.Value; }
-    });
+        return sb.ToString();
+    }
 
     [ThreadStatic] static List<JsonObject>? templatesField;
     static List<JsonObject> templates => templatesField ??= new();
@@ -37173,10 +37361,10 @@ public static class NacFormReader
     {
         foreach (var group in Arr(root["ruleGroups"]).OfType<JsonObject>())
         {
-            if (group["isEnabled"] is JsonValue ge && ge.TryGetValue<bool>(out var gon) && !gon) continue;
+            if (group["isEnabled"] is JsonValue ge && !Bool(ge) && Str(ge)?.Trim().ToLowerInvariant() is "false" or "0") continue;   // ("false" as text too, fix184)
             foreach (var rule in Arr(group["rules"]).OfType<JsonObject>())
             {
-                if (rule["isEnabled"] is JsonValue re && re.TryGetValue<bool>(out var on) && !on) continue;
+                if (rule["isEnabled"] is JsonValue re && !Bool(re) && Str(re)?.Trim().ToLowerInvariant() is "false" or "0") continue;
                 var cond = Where(rule["where"]);
                 var name = Str(rule["name"]) ?? "rule";
                 if (cond is null) { form.Notes.Add($"The rule “{name}” has a condition the tool couldn't read ({Tests(rule["where"])}): it isn't in the app."); continue; }
@@ -37196,16 +37384,30 @@ public static class NacFormReader
                         var value = Bool(t["value"]);
                         var c = negate ? $"!({cond})" : cond;
                         var when = Unnot(value ? c : $"!({c})");
-                        switch ((Str(t["property"]) ?? "").ToLowerInvariant())
+                        var prop = (Str(t["property"]) ?? "").ToLowerInvariant();
+                        // Shown, read-only or required while a rule says so, else as the control is set (fix184: several
+                        // "show" rules were joined with "and"; a hidden control with a "hide" rule showed; a rule turning
+                        // required off was ignored on a field required by itself).
+                        if (prop is "visible" or "hidden" or "hide" or "readonly" or "read-only" or "disabled" or "required")
                         {
-                            case "visible": ctl.VisibleWhen = Join(ctl.VisibleWhen, when, "&&"); break;
-                            case "readonly": ctl.ReadOnlyWhen = Join(ctl.ReadOnlyWhen, when, "||"); break;
-                            case "required": ctl.RequiredWhen = Join(ctl.RequiredWhen, when, "||"); break;
-                            case "value" when !negate:
-                                // The value it sets (a formula, or a plain value): the app's field shows it (its Default).
-                                var raw = t["value"] is JsonObject vo ? Str(vo["raw"]) : t["value"] is JsonValue vv ? (vv.TryGetValue<string>(out var vs) ? "\"" + vs.Replace("\"", "\"\"") + "\"" : vv.ToJsonString()) : null;
-                                if (raw is { Length: > 0 }) { ctl.ValueFormula = Inline(raw); ctl.ValueRule = name; ctl.ValueSets.Add((cond, ctl.ValueFormula)); }
+                            var on2 = prop is "hidden" or "hide" ? !value : value;
+                            var key = prop is "visible" or "hidden" or "hide" ? "v" : prop == "required" ? "q" : "r";
+                            if (!pending.TryGetValue((ctl, key), out var lists)) pending[(ctl, key)] = lists = (new List<string>(), new List<string>());
+                            (on2 ? lists.On : lists.Off).Add(Unnot(c));
+                            continue;
+                        }
+                        switch (prop)
+                        {
+                            case "value":
+                                // The value it sets (a formula, or a plain value): the app's field shows it (its Default). In the
+                                // else: while the condition isn't true (fix184: an else's value was dropped).
+                                var raw = t["value"] is JsonObject vo ? Str(vo["raw"]) : t["value"] is JsonValue vv ? (vv.TryGetValue<string>(out var vs) ? "\"" + vs.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : vv.ToJsonString()) : null;
+                                if (raw is { Length: > 0 }) { ctl.ValueFormula = Inline(raw); ctl.ValueRule = name; ctl.ValueSets.Add((Unnot(c), ctl.ValueFormula)); }
                                 else ctl.Notes.Add($"The rule “{name}” sets its value: that isn't converted; set its Default in Studio.");
+                                break;
+                            default:
+                                var nn = $"The rule “{name}” sets “{Str(t["property"])}” on {ctl.Title}: the app doesn't do that; check it in Studio.";
+                                if (!ctl.Notes.Contains(nn)) ctl.Notes.Add(nn);
                                 break;
                         }
                     }
@@ -37214,7 +37416,27 @@ public static class NacFormReader
                 Apply(rule["elseThens"], true);
             }
         }
+        foreach (var ((ctl, key), (on, off)) in pending)
+        {
+            var baseOn = key switch { "v" => ctl.Visible, "q" => ctl.Required, _ => ctl.ReadOnly };
+            static string Any(List<string> l) => l.Distinct().Count() == 1 ? l[0] : "(" + string.Join(") || (", l.Distinct()) + ")";
+            var parts = new List<string>();
+            if (!baseOn) { if (on.Count == 0) continue; parts.Add(Any(on)); }
+            foreach (var o in off.Distinct()) if (baseOn || !on.Contains(Unnot($"!({o})"))) parts.Add(Unnot($"!({o})"));
+            if (parts.Count == 0) continue;
+            var f = parts.Count == 1 ? parts[0] : "(" + string.Join(") && (", parts) + ")";
+            switch (key)
+            {
+                case "v": ctl.VisibleWhen = Join(ctl.VisibleWhen, f, "&&"); break;
+                case "q": ctl.RequiredWhen = Join(ctl.RequiredWhen, f, "||"); break;   // (its own setting is in the rule: Required() uses the rule)
+                default: ctl.ReadOnlyWhen = Join(ctl.ReadOnlyWhen, f, "||"); break;
+            }
+        }
+        pending.Clear();
     }
+
+    [ThreadStatic] static Dictionary<(NxControl, string), (List<string> On, List<string> Off)>? pendingStore;
+    static Dictionary<(NxControl, string), (List<string> On, List<string> Off)> pending => pendingStore ??= new();
 
     /// <summary>"!(!(x))" as x (a rule's else, the other way round, says its then again: once is enough).</summary>
     static string Unnot(string f)
@@ -37243,16 +37465,27 @@ public static class NacFormReader
     /// A control's default: a plain value, or a formula Nintex keeps as {raw: …}: today, now and the current user as the app
     /// sets them on a new item (fix180: Submission date and Submitted by were empty on a new item, set in Nintex).
     /// </summary>
+    /// <summary>A formula as Nintex keeps it: {raw: "…"} or the text itself (fix184: a plain text formula made the whole form unreadable).</summary>
+    static string? RawOf(JsonNode? n) => n is JsonObject o ? Str(o["raw"]) ?? Str(o["value"]) : Str(n);
+
     static string? DefaultOf(JsonNode? d)
     {
-        var raw = d is JsonObject o ? Str(o["raw"]) ?? Str(o["value"]) : Str(d);
+        // Several values (a multiple choice's defaults): one text, ";" between them (fix184: an array was dropped).
+        if (d is JsonArray arr) { var vals = arr.Select(Str).Where(x => !string.IsNullOrEmpty(x)).ToList(); return vals.Count == 0 ? null : string.Join(";", vals); }
+        var formula = d is JsonObject;
+        var raw = RawOf(d);
         if (raw is not { Length: > 0 }) return null;
+        // Only a formula is read for today, now and the current user (fix184: "Pay today" became the date, "Now" a choice's "now").
+        if (!formula) return raw.Trim().ToLowerInvariant() is "today()" or "now()" or "datenow()" or "datetoday()" ? DefaultOf(new JsonObject { ["raw"] = raw }) : raw;
+        raw = Inline(raw);
         var flat = Regex.Replace(raw, @"[\s_\-]", "").ToLowerInvariant();
-        if (flat.Contains("currentdatetime") || flat.Contains("datenow") || flat.Contains("now()") || flat.Contains("currenttime") || flat == "now") return "now";
-        if (flat.Contains("currentdate") || flat.Contains("today")) return "today";
-        if (flat.Contains("currentuser") || flat.Contains("initiator") || flat.Contains("user().") || flat.Contains("loggedinuser")) return "currentuser";
-        return d is JsonObject ? null : raw;
+        if (flat is "datenow()" or "now()" or "now" or "[context].[currentdateandtime]" or "[context].[currentdatetime]" or "[context].[currenttime]" or "currentdatetime()") return "now";
+        if (flat is "datetoday()" or "today()" or "today" or "[context].[currentdate]" or "currentdate()" or "todaydate()") return "today";
+        if (flat is "[context].[currentuser]" or "[workflowcontext].[initiator]" or "currentuser()" or "[context].[initiator]") return "currentuser";
+        // Any other formula (the current user's email, a fixed number, a variable, concat(…)): translated by the app (fix184).
+        return "fx:" + raw;
     }
+
 
     /// <summary>A condition's tests as Nintex names them (code, and what's tested), for a rule that couldn't be read (fix180).</summary>
     static string Tests(JsonNode? where)
@@ -37275,28 +37508,73 @@ public static class NacFormReader
         if (where is not JsonObject w) return null;
         if (w["conditions"] is JsonArray parts)
         {
-            var op = w["ruleOperator"] is JsonValue v && v.TryGetValue<int>(out var o) && o == 2 ? "||" : "&&";
+            var op = Str(w["ruleOperator"])?.Trim().ToLowerInvariant() is "2" or "or" or "any" ? "||" : "&&";   // ("2" or "or" as text too, fix184)
             var list = parts.Select(Where).ToList();
             if (list.Count == 0 || list.Any(x => x is null)) return null;
             return list.Count == 1 ? list[0] : "(" + string.Join($") {op} (", list) + ")";
         }
         var code = (Str(w["code"]) ?? Str(w["operator"]) ?? Str(w["comparison"]) ?? "").ToLowerInvariant();
         var ident = w["identifier"] as JsonObject;
+        // A button's click (rule-event-click): true once it's been clicked, its rule then applies (fix183: "Add Member"
+        // showed nothing, Member Info 2 always shown).
+        if (code.Contains("event-click") || code is "click" or "on-click" or "button-click" or "clicked")
+            return (Str(ident?["name"]) ?? Str(ident?["variableId"]) ?? Str(ident?["id"]) ?? Str(w["identifier"])) is { Length: > 0 } btn ? $"[Form].[__clicked_{btn}]" : null;
         var fmv = Str(ident?["variableId"]) is { } vid && vid.StartsWith("__fmv_", StringComparison.Ordinal) ? $"[Form mode].[Is {vid[6..]} mode]" : null;
-        var left = fmv ?? Str(ident?["raw"]) ?? ((Str(ident?["variableId"]) ?? Str(ident?["name"])) is { } nm ? $"[Form].[{nm}]" : Str(w["identifier"]) is { } idn ? $"[Form].[{idn}]" : null);
+        // (A name that is a reference itself, "[Form].[Projects]": as it is, fix184.)
+        static string Ref(string n) => n.TrimStart().StartsWith("[", StringComparison.Ordinal) ? n : $"[Form].[{n}]";
+        var left = fmv ?? Str(ident?["raw"]) ?? ((Str(ident?["variableId"]) ?? Str(ident?["name"])) is { } nm ? Ref(nm) : Str(w["identifier"]) is { } idn ? Ref(idn) : null);
         if (left is null) return null;
-        // "true"/"false" as text (a yes/no compared with true): the boolean, else a ticked checkbox never matched (fix174).
-        // Several values (a choice is any of them): each tested, joined with "or" ("and" for contains-all, not-…) (fix180).
+        // The test's own words in one spelling (fix184: is-any-of became "is-of" and matched nothing; does-not-contain and
+        // contains-none weren't read): several of a multiple choice is "contains", none of them "not-contains".
+        var multi = code.Contains("multi") || code.Contains("checkbox");
+        code = code.Replace("is-not-checked", "is-false").Replace("not-checked", "is-false").Replace("is-unchecked", "is-false").Replace("is-checked", "is-true")
+                   .Replace("is-not-selected", "is-false").Replace("is-selected", "is-true")
+                   .Replace("does-not-contain", "not-contains").Replace("not-contain", "not-contains").Replace("not-containss", "not-contains")
+                   .Replace("contains-none", "not-contains").Replace("contains-any", "contains").Replace("contains-all", "contains").Replace("includes", "contains")
+                   .Replace("is-any-of", multi ? "contains" : "equals").Replace("any-of", multi ? "contains" : "equals")
+                   .Replace("is-none-of", multi ? "not-contains" : "not-equals").Replace("none-of", multi ? "not-contains" : "not-equals").Replace("one-of", "equals");
+        var all = code.Contains("all") || code.Contains("not") || code.Contains("none");
+        // Several values (a choice is any of them): each tested, joined with "or" ("and" for all / not / none) (fix180).
         if (w["value"] is JsonArray many && many.Count > 0)
         {
-            var each = many.Select(m => Where(new JsonObject { ["code"] = code.Replace("-any", "").Replace("-all", "").Replace("-one-of", "-equals").Replace("is-any-of", "equals").Replace("is-none-of", "not-equals"), ["identifier"] = w["identifier"]?.DeepClone(), ["value"] = m?.DeepClone() })).ToList();
+            var each = many.Select(m => Where(new JsonObject { ["code"] = code.Replace("-all", ""), ["identifier"] = w["identifier"]?.DeepClone(), ["value"] = m?.DeepClone() })).ToList();
             if (each.Any(x => x is null)) return null;
-            var join = code.Contains("all") || code.Contains("not") || code.Contains("none") ? "&&" : "||";
-            return each.Count == 1 ? each[0] : "(" + string.Join($") {join} (", each) + ")";
+            return each.Count == 1 ? each[0] : "(" + string.Join($") {(all ? "&&" : "||")} (", each) + ")";
         }
-        code = code.Replace("is-not-checked", "is-false").Replace("not-checked", "is-false").Replace("contains-any", "contains").Replace("contains-all", "contains").Replace("includes", "contains").Replace("is-checked", "is-true").Replace("is-unchecked", "is-false")
-                   .Replace("is-selected", "is-true").Replace("is-not-selected", "is-false").Replace("is-any-of", "equals").Replace("is-none-of", "not-equals");
-        var right = w["value"] is JsonValue rv ? (rv.TryGetValue<string>(out var s) ? (s.Trim().ToLowerInvariant() is "true" or "false" ? s.Trim().ToLowerInvariant() : "\"" + s.Replace("\"", "\"\"") + "\"") : rv.ToJsonString()) : "\"\"";
+        var date = code.StartsWith("date") || code.Contains("-before") || code.Contains("-after") || code.EndsWith("-on");
+        var number = code.StartsWith("number") || code.StartsWith("currency") || code.StartsWith("integer") || code.StartsWith("decimal");
+        // The value: a formula ({raw: …}) as itself; "true"/"false" as the boolean (fix174); a number as a number; a date as a
+        // date; text quoted Nintex's way (a backslash before a quote: doubled quotes ended the text early, fix184).
+        string? right = w["value"] switch
+        {
+            JsonObject vo when (Str(vo["raw"]) ?? Str(vo["value"])) is { Length: > 0 } raw => "(" + Inline(raw) + ")",
+            JsonValue rv when rv.TryGetValue<string>(out var s) => s.Trim().ToLowerInvariant() is "true" or "false" ? s.Trim().ToLowerInvariant()
+                : number && double.TryParse(s.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _) ? s.Trim()
+                : date && DateTime.TryParse(s.Trim(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var dv) ? $"__date(\"{dv:yyyy-MM-dd}\")"
+                : "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"",
+            JsonValue rv => rv.ToJsonString(),
+            _ => null,
+        };
+        var needsValue = !(code.EndsWith("is-true") || code.EndsWith("is-false") || code.EndsWith("empty") || code.EndsWith("has-value"));
+        if (needsValue && right is null) return null;   // (a comparison with nothing: not a formula to guess, fix184)
+        right ??= "\"\"";
+        if (date)
+        {
+            // Dates compared as dates (fix184: before/after weren't read; "on" compared the date's text with "2024-01-01").
+            var d = $"__date({left})";
+            var r = right.StartsWith("__date(", StringComparison.Ordinal) ? right : $"__date({right})";
+            var op = code switch
+            {
+                var c when c.Contains("on-or-before") || c.Contains("before-or-on") || c.Contains("less-than-or-equal") => "<=",
+                var c when c.Contains("on-or-after") || c.Contains("after-or-on") || c.Contains("greater-than-or-equal") => ">=",
+                var c when c.Contains("before") || c.Contains("less-than") => "<",
+                var c when c.Contains("after") || c.Contains("greater-than") => ">",
+                var c when c.Contains("not-equal") || c.EndsWith("not-on") => "!=",
+                var c when c.EndsWith("-on") || c.Contains("equal") => "==",
+                _ => null,
+            };
+            if (op is not null) return $"{d} {op} {r}";
+        }
         return code switch
         {
             var c when c.EndsWith("is-true") => left,
@@ -37457,6 +37735,8 @@ public static class ClassicFormReader
                     form.Notes.Add($"The button “{label}” printed the form: Power Apps' Print() function prints the screen (add a button with OnSelect = Print()).");
                 continue;
             }
+            // A classic panel: a plain box, never a collapsible group with a bar (fix184); its name isn't a heading.
+            if (c.Kind == NxControlKind.Section) { c.Collapsible = false; c.Collapsed = false; c.NoHeader = true; }
             if (c.Kind == NxControlKind.Lookup)
             {
                 // A List Lookup: the list it reads (by name, not its ID) and the column it shows.
@@ -37628,8 +37908,12 @@ public static class ClassicFormReader
                     c.Invalid.Add((expr, Child(r, "ValidationMessage", "ErrorMessage", "Message") ?? $"{c.Title} isn't valid"));
                     continue;
                 }
-                if (Bool(Child(r, "HideControl", "Hide"))) c.VisibleWhen = c.VisibleWhen is null ? $"not({expr})" : $"({c.VisibleWhen}) && (not({expr}))";
-                if (Bool(Child(r, "DisableControl", "Disable"))) c.ReadOnlyWhen = c.ReadOnlyWhen is null ? expr : $"({c.ReadOnlyWhen}) || ({expr})";
+                // Hide / Disable as the rule's type too, with no HideControl or DisableControl element (fix184: such rules vanished).
+                var hide = Bool(Child(r, "HideControl", "Hide")) || type is "hide" or "hidecontrol" or "hidden";
+                var disable = Bool(Child(r, "DisableControl", "Disable")) || type is "disable" or "disablecontrol" or "disabled" or "readonly";
+                if (hide) c.VisibleWhen = c.VisibleWhen is null ? $"not({expr})" : $"({c.VisibleWhen}) && (not({expr}))";
+                if (disable) c.ReadOnlyWhen = c.ReadOnlyWhen is null ? expr : $"({c.ReadOnlyWhen}) || ({expr})";
+                if (!hide && !disable) form.Notes.Add($"The rule “{name}” ({type}) neither hides nor disables a control the tool can tell: check it in Studio.");
             }
         }
     }
@@ -37700,6 +37984,7 @@ public static class NxListColumns
             bound++;
             c.Column = f.InternalName;
             c.ColumnType = f.Type;
+            if (f.Required) c.Required = true;   // (the list's own Required, fix184)
             var t = f.Type;
             switch (t)
             {
@@ -37722,6 +38007,7 @@ public static class NxListColumns
                     break;
                 case "Note":
                     if (c.Kind is NxControlKind.Choice or NxControlKind.MultiChoice) c.TextColumn = true;
+                    else if (c.Kind == NxControlKind.RichText) c.Kind = NxControlKind.MultiLine;   // (a plain column keeps text, not HTML: fix184)
                     else if (c.Kind is not (NxControlKind.MultiLine or NxControlKind.RichText or NxControlKind.Text or NxControlKind.Calculated or NxControlKind.Lookup or NxControlKind.Person)) c.Kind = NxControlKind.MultiLine;
                     break;
                 case "Number" or "Integer" or "Counter":
@@ -37741,7 +38027,11 @@ public static class NxListColumns
                     break;
                 case "User" or "UserMulti":
                     if (c.Kind != NxControlKind.Person) c.Kind = NxControlKind.Person;
-                    c.Multi = t == "UserMulti";
+                    c.Multi = t == "UserMulti";   // (fix183: a picker of several on a column of one: "the type of 'Submittedby' does not match")
+                    break;
+                case "Lookup" or "LookupMulti":
+                    if (c.Kind is not (NxControlKind.Lookup or NxControlKind.Calculated)) c.Kind = NxControlKind.Lookup;
+                    c.Multi = t == "LookupMulti";
                     break;
                 case "Calculated" or "Computed":
                     c.ReadOnly = true;
@@ -37826,6 +38116,11 @@ public static class NxFormula
                     continue;
                 }
                 if (head.Equals("Form mode", StringComparison.OrdinalIgnoreCase)) list.Add(new Tok(T.Ref, "", new NxRef(NxRefKind.FormMode, parts.Skip(1).ToList())));
+                // [Form].[Item: ID], [Form].[Item: Created by (Display name)]: the item's own properties (fix183).
+                else if (head.Equals("Form", StringComparison.OrdinalIgnoreCase) && parts.Count == 2 && Regex.Match(parts[1], @"^\s*Item\s*:\s*(.+?)\s*$", RegexOptions.IgnoreCase) is { Success: true } im)
+                    list.Add(new Tok(T.Ref, "", new NxRef(NxRefKind.ItemProperty, new[] { im.Groups[1].Value })));
+                else if (head.Equals("Item", StringComparison.OrdinalIgnoreCase) || head.Equals("Item properties", StringComparison.OrdinalIgnoreCase))
+                    list.Add(new Tok(T.Ref, "", new NxRef(NxRefKind.ItemProperty, new[] { string.Join(" ", parts.Skip(1)) })));
                 else if (head.Equals("Form", StringComparison.OrdinalIgnoreCase)) list.Add(new Tok(T.Ref, "", new NxRef(NxRefKind.Control, parts.Skip(1).Where(x => !x.Equals("CurrentRow", StringComparison.OrdinalIgnoreCase)).ToList())));
                 else list.Add(new Tok(T.Ref, "", new NxRef(NxRefKind.Control, parts.Where(x => !x.Equals("CurrentRow", StringComparison.OrdinalIgnoreCase)).ToList())));
                 continue;
@@ -37857,8 +38152,9 @@ public static class NxFormula
             {
                 var sb = new StringBuilder();
                 i++;
-                while (i < s.Length && s[i] != c)
+                while (i < s.Length && (s[i] != c || i + 1 < s.Length && s[i + 1] == c))
                 {
+                    if (s[i] == c) { sb.Append(c); i += 2; continue; }   // ('It''s', "say ""hi""": a doubled quote is one, fix184)
                     if (s[i] == '\\' && i + 1 < s.Length) { sb.Append(s[i + 1]); i += 2; continue; }
                     sb.Append(s[i++]);
                 }
@@ -37880,6 +38176,14 @@ public static class NxFormula
             {
                 var start = i;
                 while (i < s.Length && (char.IsLetterOrDigit(s[i]) || s[i] == '_')) i++;
+                // Datetime.TotalDays (dateDiff's unit): the unit's name as text (fix184).
+                if (i + 1 < s.Length && s[i] == '.' && char.IsLetter(s[i + 1]) && s[start..i].Equals("Datetime", StringComparison.OrdinalIgnoreCase))
+                {
+                    var u = ++i;
+                    while (i < s.Length && char.IsLetterOrDigit(s[i])) i++;
+                    list.Add(new Tok(T.Str, s[u..i]));
+                    continue;
+                }
                 list.Add(new Tok(T.Ident, s[start..i]));
                 continue;
             }
@@ -37890,7 +38194,7 @@ public static class NxFormula
                 case '(': list.Add(new Tok(T.LParen, "(")); break;
                 case ')': list.Add(new Tok(T.RParen, ")")); break;
                 case ',' or ';': list.Add(new Tok(T.Comma, ",")); break;
-                case '!' or '<' or '>' or '=' or '+' or '-' or '*' or '/' or '&': list.Add(new Tok(T.Op, c.ToString())); break;
+                case '!' or '<' or '>' or '=' or '+' or '-' or '*' or '/' or '&' or '%': list.Add(new Tok(T.Op, c.ToString())); break;
                 default: throw new Untranslatable();
             }
             i++;
@@ -37905,9 +38209,11 @@ public static class NxFormula
         var key = string.Concat(parts.Select(x => new string(x.Where(char.IsLetterOrDigit).ToArray()))).ToLowerInvariant();
         return key switch
         {
-            "currentuser" or "currentuseremail" or "currentuserworkemail" or "currentuseremailaddress" or "useremail" => "User().Email",
+            "currentuser" or "currentuseremail" or "currentuserworkemail" or "currentuseremailaddress" or "useremail" or "currentuseremailaddressemail" => "User().Email",
+            "currentuserfirstname" => "Office365Users.MyProfileV2().givenName",
+            "currentuserlastname" => "Office365Users.MyProfileV2().surname",
             "currentusername" or "currentuserdisplayname" or "currentuserfullname" or "username" or "currentuserpreferredname" => "User().FullName",
-            "currentuserlogin" or "currentuserloginname" or "currentuseraccount" => "User().Email",
+            "currentuserlogin" or "currentuserloginname" or "currentuseraccount" => "(\"i:0#.f|membership|\" & Lower(User().Email))",   // (a login name, claims as SharePoint has it: fix184)
             "currentdate" or "today" => "Today()",
             "currentdateandtime" or "currentdatetime" or "now" or "currenttime" => "Now()",
             "currentuserdepartment" => "Office365Users.MyProfileV2().department",
@@ -38003,7 +38309,7 @@ public static class NxFormula
         string Term()
         {
             var left = Unary();
-            while (IsOp("*", "/")) { var op = Take().Text; left = $"{left} {op} {Unary()}"; }
+            while (IsOp("*", "/", "%")) { var op = Take().Text; left = op == "%" ? $"Mod({left}, {Unary()})" : $"{left} {op} {Unary()}"; }   // (% as Mod: fix184)
             return left;
         }
 
@@ -38078,10 +38384,27 @@ public static class NxFormula
         }
 
         /// <summary>A .NET date format ("MM/dd/yyyy HH:mm tt") as Power Fx's ("mm/dd/yyyy hh:mm AM/PM"): month is m, hour h.</summary>
-        static string DateFormat(string literal) => Regex.Replace(literal, "M+|H+|tt", m => m.Value switch
+        static string DateFormat(string literal)
         {
-            "tt" => "AM/PM", var x when x[0] == 'M' => x.ToLowerInvariant(), var x => x.ToLowerInvariant(),
-        });
+            // .NET's one-letter formats (fix184: "d" became the day number).
+            var inner = literal.Length >= 2 && literal[0] == '"' ? literal[1..^1] : literal;
+            switch (inner)
+            {
+                case "d": return "DateTimeFormat.ShortDate";
+                case "D": return "DateTimeFormat.LongDate";
+                case "t": return "DateTimeFormat.ShortTime";
+                case "T": return "DateTimeFormat.LongTime";
+                case "g": return "DateTimeFormat.ShortDateTime";
+                case "G": return "DateTimeFormat.LongDateTime";
+            }
+            // 12-hour hours without tt are still 12-hour in .NET: Power Fx needs AM/PM for that (fix184).
+            var twelve = Regex.IsMatch(inner, "(?<!h)h{1,2}(?!h)") && !inner.Contains("tt");
+            var outp = Regex.Replace(literal, "M+|H+|tt", m => m.Value switch
+            {
+                "tt" => "AM/PM", var x when x[0] == 'M' => x.ToLowerInvariant(), var x => x.ToLowerInvariant(),
+            });
+            return twelve && outp.EndsWith('"') ? outp[..^1] + " AM/PM\"" : outp;
+        }
 
         /// <summary>A text literal ("…").</summary>
         static bool IsText(string e) => e.Length >= 2 && e[0] == '"' && e[^1] == '"' && !e[1..^1].Replace("\"\"", "").Contains('"');
@@ -38089,7 +38412,16 @@ public static class NxFormula
         /// <summary>Text already (a literal, a text box's text, a choice's value, a concatenation): no Text() around it.</summary>
         static bool IsTextValue(string e) => IsText(e) || e.EndsWith(".Text", StringComparison.Ordinal) || e.EndsWith(".Selected.Value", StringComparison.Ordinal)
                                              || e.EndsWith(".Selected.Mail", StringComparison.Ordinal) || e.EndsWith(".Selected.Email", StringComparison.Ordinal)
-                                             || e.StartsWith("Concat(", StringComparison.Ordinal) || e.StartsWith("Text(", StringComparison.Ordinal) || e.EndsWith(".HtmlText", StringComparison.Ordinal);
+                                             || e.StartsWith("Concat(", StringComparison.Ordinal) || e.StartsWith("Text(", StringComparison.Ordinal) || e.EndsWith(".HtmlText", StringComparison.Ordinal)
+                                             // (text functions' results too: "upper(a) + lower(b)" was a number's +, fix184)
+                                             || Regex.IsMatch(e, @"^(Concatenate|Mid|Left|Right|Upper|Lower|Trim|TrimEnds|Substitute|Proper|Replace|PlainText|Char)\(") && Balanced(e[(e.IndexOf('(') + 1)..^1]) && e.EndsWith(')');
+
+        static bool Balanced(string t)
+        {
+            var depth = 0; var inText = false;
+            foreach (var ch in t) { if (ch == '"') inText = !inText; if (inText) continue; if (ch == '(') depth++; else if (ch == ')' && --depth < 0) return false; }
+            return depth == 0 && !inText;
+        }
 
         static string Call(string name, List<string> a)
         {
@@ -38100,9 +38432,13 @@ public static class NxFormula
                 "and" when a.Count >= 2 => "And(" + string.Join(", ", a) + ")",
                 "or" when a.Count >= 2 => "Or(" + string.Join(", ", a) + ")",
                 "isnullorempty" or "isempty" or "isblank" => $"IsBlank({One()})",
+                // A multiple choice's picks (Concat(table, Value, ";")): one of them exactly, not part of a name (fix184:
+                // "Red" matched "Red wine").
+                "contains" when a.Count == 2 && Regex.Match(a[0], @"^Concat\((.+), Value, "";""\)$") is { Success: true } picks && Balanced(picks.Groups[1].Value) => $"({a[1]} in ({picks.Groups[1].Value}).Value)",
                 "contains" when a.Count == 2 => $"({a[1]} in {(IsTextValue(a[0]) ? a[0] : $"Text({a[0]})")})",
                 "equals" when a.Count == 2 => $"({a[0]} = {a[1]})",
                 "if" or "ifelse" when a.Count == 3 => $"If({a[0]}, {a[1]}, {a[2]})",
+                "if" when a.Count == 2 => $"If({a[0]}, {a[1]})",   // (no else: blank, fix184)
                 "length" or "len" => $"Len({One()})",
                 "lower" or "tolower" => $"Lower({One()})",
                 "upper" or "toupper" => $"Upper({One()})",
@@ -38139,6 +38475,26 @@ public static class NxFormula
                 "datediffhours" when a.Count == 2 => $"DateDiff({a[0]}, {a[1]}, TimeUnit.Hours)",
                 "datediffminutes" when a.Count == 2 => $"DateDiff({a[0]}, {a[1]}, TimeUnit.Minutes)",
                 "datediffseconds" when a.Count == 2 => $"DateDiff({a[0]}, {a[1]}, TimeUnit.Seconds)",
+                // Nintex's other names (fix184): dateAddDays…, greaterThan…, inArray, isDate, date(d, m, y), dateDiff("TotalDays", a, b).
+                "dateadddays" when a.Count == 2 => $"DateAdd({a[0]}, {a[1]}, TimeUnit.Days)",
+                "dateaddhours" when a.Count == 2 => $"DateAdd({a[0]}, {a[1]}, TimeUnit.Hours)",
+                "dateaddminutes" when a.Count == 2 => $"DateAdd({a[0]}, {a[1]}, TimeUnit.Minutes)",
+                "dateaddmonths" when a.Count == 2 => $"DateAdd({a[0]}, {a[1]}, TimeUnit.Months)",
+                "dateaddyears" when a.Count == 2 => $"DateAdd({a[0]}, {a[1]}, TimeUnit.Years)",
+                "dateaddseconds" when a.Count == 2 => $"DateAdd({a[0]}, {a[1]}, TimeUnit.Seconds)",
+                "greaterthan" when a.Count == 2 => $"({a[0]} > {a[1]})",
+                "greaterthanorequal" or "greaterthanorequalto" when a.Count == 2 => $"({a[0]} >= {a[1]})",
+                "lessthan" when a.Count == 2 => $"({a[0]} < {a[1]})",
+                "lessthanorequal" or "lessthanorequalto" when a.Count == 2 => $"({a[0]} <= {a[1]})",
+                "inarray" when a.Count == 2 => $"({a[1]} in {a[0]})",
+                "isdate" => $"!IsError(DateValue(Text({One()})))",
+                "date" when a.Count is 3 => $"Date({a[2]}, {a[1]}, {a[0]})",
+                "date" when a.Count is 5 or 6 => $"DateTime({a[2]}, {a[1]}, {a[0]}, {a[3]}, {a[4]}, {(a.Count == 6 ? a[5] : "0")})",
+                "datediff" when a.Count == 3 && Regex.Match(a[0], @"^""(?:Total)?(Days|Hours|Minutes|Seconds|Months|Years|Weeks)""$", RegexOptions.IgnoreCase) is { Success: true } du
+                    => du.Groups[1].Value.Equals("Weeks", StringComparison.OrdinalIgnoreCase) ? $"(DateDiff({a[1]}, {a[2]}, TimeUnit.Days) / 7)" : $"DateDiff({a[1]}, {a[2]}, TimeUnit.{char.ToUpperInvariant(du.Groups[1].Value[0])}{du.Groups[1].Value[1..].ToLowerInvariant()})",
+                "datediff" when a.Count == 3 && Regex.Match(a[2], @"^""(d|day|days|h|hour|hours|m|mi|minute|minutes|s|second|seconds|mo|month|months|y|yyyy|year|years)""$", RegexOptions.IgnoreCase) is { Success: true } u2
+                    => $"DateDiff({a[0]}, {a[1]}, TimeUnit.{u2.Groups[1].Value.ToLowerInvariant() switch { "d" or "day" or "days" => "Days", "h" or "hour" or "hours" => "Hours", "m" or "mi" or "minute" or "minutes" => "Minutes", "s" or "second" or "seconds" => "Seconds", "mo" or "month" or "months" => "Months", _ => "Years" }})",
+                "datediff" when a.Count == 2 => $"DateDiff({a[0]}, {a[1]}, TimeUnit.Days)",
                 "adddays" when a.Count == 2 => $"DateAdd({a[0]}, {a[1]}, TimeUnit.Days)",
                 "addhours" when a.Count == 2 => $"DateAdd({a[0]}, {a[1]}, TimeUnit.Hours)",
                 "addminutes" when a.Count == 2 => $"DateAdd({a[0]}, {a[1]}, TimeUnit.Minutes)",
@@ -38171,7 +38527,11 @@ public static class NxFormula
                 "formatnumber" when a.Count == 1 => $"Text({a[0]}, \"#,##0.##\")",
                 "formatcurrency" or "currency" when a.Count is 1 or 2 => $"Text({a[0]}, \"$#,##0.00\")",
                 "dayofweek" or "weekday" => $"(Weekday({One()}) - 1)",   // Nintex counts Sunday as 0, Power Fx as 1
+                // A rule's date test (fix184): a date as it is, text read as a date.
+                "__date" => IsTextValue(One()) ? $"DateValue({a[0]})" : a[0],
                 "converttodate" or "parsedate" or "todate" or "datevalue" => IsTextValue(One()) ? $"DateValue({a[0]})" : $"DateValue(Text({a[0]}))",
+                // A picker of several (Concat(x.SelectedItems, …)): how many are picked (fix184: at most 1).
+                "count" when a.Count == 1 && Regex.Match(a[0], @"^Concat\(([\w.]+\.SelectedItems|ForAll\(.+\)), \w+, "";""\)$") is { Success: true } many && Balanced(many.Groups[1].Value) => $"CountRows({many.Groups[1].Value})",
                 "count" when a.Count >= 1 => "CountA([" + string.Join(", ", a) + "])",   // the values given that aren't empty
                 "insert" when a.Count == 3 => $"(Left({a[0]}, {a[1]}) & {a[2]} & Mid({a[0]}, {a[1]} + 1))",
                 "remove" when a.Count == 3 => $"(Left({a[0]}, {a[1]}) & Mid({a[0]}, {a[1]} + {a[2]} + 1))",
@@ -39015,6 +39375,18 @@ public sealed class NxControl
     public string? LinkUrl { get; set; }
     public string? ImageUrl { get; set; }
     public int ImageHeight { get; set; }
+    /// <summary>A picture's width as Nintex sizes it: pixels, or a share of its cell ("50%"); null = as wide as it is (fix182).</summary>
+    public string? ImageWidth { get; set; }
+    /// <summary>Where Nintex puts a picture in its cell: left, center or right (fix182).</summary>
+    public string? ImageAlign { get; set; }
+    /// <summary>The box's grey text before anything is typed or chosen ("Please select"), as Nintex shows it (fix182).</summary>
+    public string? Placeholder { get; set; }
+    /// <summary>A drop-down people can type into to search (Nintex's "searchable"); otherwise it only opens (fix182).</summary>
+    public bool Searchable { get; set; }
+    /// <summary>A Choice - Multiple drop-down whose choices are checkboxes in its list, as Nintex's (fix182).</summary>
+    public bool DropBoxes { get; set; }
+    /// <summary>A button's look as Nintex styles it: Fill, Color, BorderColor, BorderThickness, Radius, Size, Font, HoverFill, HoverColor, Width, Height (fix182).</summary>
+    public Dictionary<string, string> Style { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>The list column's type, when the list's columns were given (Choice, Text, Number…; fix178).</summary>
     public string? ColumnType { get; set; }
     /// <summary>A choice kept in a text column (the list says so): a drop-down or checkboxes saving the text (fix178).</summary>
@@ -39137,6 +39509,8 @@ public sealed class NxForm
     public string? ThemePrimary { get; set; }
     public string? ThemeHeader { get; set; }
     public string? ThemeBackground { get; set; }
+    /// <summary>The form's button look from its theme (as NxControl.Style), for its buttons that don't set their own (fix182).</summary>
+    public Dictionary<string, string> ButtonStyle { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<string> Notes { get; set; } = new();
     public string? NotReadable { get; set; }
     /// <summary>The form's own JavaScript and CSS (classic designer), kept for whoever rebuilds what they did.</summary>
@@ -39223,7 +39597,6 @@ public static class NxPackages
 
     public static void Add(NxInventory inv, string fileName, byte[] bytes)
     {
-        if (ListColumns(inv, fileName, bytes)) return;
         Read(inv, fileName, bytes, fileName, 0);
     }
 
@@ -39276,6 +39649,8 @@ public static class NxPackages
 
     static void Read(NxInventory inv, string name, byte[] bytes, string from, int depth)
     {
+        // A list's columns file (Export-ListColumns.ps1), on its own, in a zip or uploaded with the others (fix184).
+        if (ListColumns(inv, name, bytes)) return;
         if (bytes.Length >= 4 && bytes[0] == 'P' && bytes[1] == 'K')
         {
             if (depth >= MaxDepth) { inv.Notes.Add($"{from}: zips nested too deep, not opened."); return; }
@@ -41332,7 +41707,8 @@ public sealed partial class PowerAppsYaml
     readonly Dictionary<NxControl, string> names = new(ReferenceEqualityComparer.Instance);
     /// <summary>A repeating section's controls: the section they're in (their values are a row's fields).</summary>
     readonly Dictionary<NxControl, NxControl> rowOf = new(ReferenceEqualityComparer.Instance);
-    readonly HashSet<string> taken = new(StringComparer.OrdinalIgnoreCase) { "App", "FormScreen", "frmMain", "dc_Title", "dc_PrimaryNameKept", "btnSubmit", "btnCancel", "btnBack", "btnNext", "lblTitle", "lblPage", "cntSteps", "cntForm", "BrowseScreen", "btnEdit", "lblBrowseTitle", "btnBrowseNew", "txtBrowseSearch", "galItems", "lblItemTitle", "lblItemWhen", "icoItemEdit", "icoItemOpen", "lnItem", "cntButtons", "rectFooter", "rectFooterLine", "btnSave", "dc_Buttons", "dc_Top", "btnTop" };
+    readonly HashSet<string> taken = new(StringComparer.OrdinalIgnoreCase) { "App", "FormScreen", "frmMain", "dc_Title", "dc_PrimaryNameKept", "btnSubmit", "btnCancel", "btnBack", "btnNext", "lblTitle", "lblPage", "cntSteps", "cntForm", "BrowseScreen", "btnEdit", "lblBrowseTitle", "btnBrowseNew", "txtBrowseSearch", "galItems", "lblItemTitle", "lblItemWhen", "icoItemEdit", "icoItemOpen", "lnItem", "rectBrowsePanel", "rectBrowseLine", "icoItemView",
+        "lblBrowseHead1", "lblBrowseHead2", "lblBrowseHead3", "lblBrowseHead4", "lblBrowseHead5", "lblItemCol1", "lblItemCol2", "lblItemCol3", "lblItemCol4", "lblItemCol5", "cntButtons", "rectFooter", "rectFooterLine", "btnSave", "dc_Buttons", "dc_Top", "btnTop" };
     readonly NxAppOutput output = new();
     IReadOnlyList<Y>? _msappScreen; string _msappOnVisible = "", _msappOnStart = "";
     IReadOnlyList<Y>? _msappBrowse; string _msappBrowseOnVisible = "";
@@ -41348,7 +41724,7 @@ public sealed partial class PowerAppsYaml
     bool TextBacked(NxControl c) => c.TextColumn || AsText.Contains(c);
 
     /// <summary>A list form's lookup that names no list to look up: a text box on a text column (NxListScript.FromForm).</summary>
-    bool LookupAsText(NxControl c) => ListForm && !rowOf.ContainsKey(c) && c.Kind == NxControlKind.Lookup && c.LookupList is null;
+    bool LookupAsText(NxControl c) => ListForm && !rowOf.ContainsKey(c) && c.Kind == NxControlKind.Lookup && c.LookupList is null && c.ColumnType is not ("Lookup" or "LookupMulti");   // (a real lookup column, from the list's columns: Choices of it, fix184)
     bool Paged => form.Pages.Count > 1;
     string DataSource => Quote(form.List ?? "");
 
@@ -41413,6 +41789,18 @@ public sealed partial class PowerAppsYaml
                 rowOf[inner] = rep;
         var controls = form.Controls().Where(c => c.Kind is not (NxControlKind.Space or NxControlKind.Section)).ToList();
         output.Controls = controls.Count;
+        // Nintex's Choice - Multiple drop-down lists its choices with checkboxes: the same in the app, a box that opens its
+        // checkboxes under it (fix182: a combo box without checkboxes, and no fill-in box).
+        if (ListForm && Pick("Choice", "auto") is not ("dropdown" or "combobox"))
+            foreach (var c in form.Controls().Where(c => c.Kind == NxControlKind.MultiChoice && !c.Buttons && c.Choices.Count is > 0 and <= 60 && !c.Terms && !rowOf.ContainsKey(c)
+                         && !(form.Dataverse is not null && c.Column is not null && !TextBacked(c))))
+            { c.DropBoxes = true; c.Buttons = true; c.Inline = false; }
+        // A column some controls fill with several choices and others with one (Nintex shows one or another by the request's
+        // type): a column of several, so each fills it as one (fix183: "Expected Record value" on the single ones' Update).
+        if (ListForm)
+            foreach (var g in form.Controls().Where(c => c.Column is not null && c.ColumnType is null && !rowOf.ContainsKey(c) && c.Kind is NxControlKind.Choice or NxControlKind.MultiChoice)
+                         .GroupBy(c => c.Column!, StringComparer.OrdinalIgnoreCase).Where(g => g.Any(c => c.Kind == NxControlKind.MultiChoice) && g.Any(c => c.Kind == NxControlKind.Choice)))
+                foreach (var c in g.Where(c => c.Kind == NxControlKind.Choice && !c.TextColumn)) forcedMulti.Add(c);
 
         var screen = ListForm ? ListScreen() : StartScreen();
         var sb = new StringBuilder();
@@ -41426,9 +41814,11 @@ public sealed partial class PowerAppsYaml
         if (ListForm) onVisible.Add($"With({{pid: Value(Coalesce(Param(\"ID\"), Param(\"id\"), Param(\"Id\")))}}, If(IsBlank(varItem) && !IsBlank(pid), Set(varItem, LookUp({DataSource}, {KeyIs("pid")}))))");
         if (Paged) onVisible.Add("Set(varPage, 1)");
         if (!ListForm) onVisible.Add("Set(varSubmitted, false)");
-        if (!ListForm) onVisible.AddRange(Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))).Select(r => $"ClearCollect({Col(r)}, {Record(r)})"));
+        if (!ListForm) onVisible.AddRange(Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))).Select(r => $"ClearCollect({Col(r)}, {(r.MinRows > 1 && Inner(r).Count == 0 && !rowOf.ContainsKey(r) ? $"ForAll(Sequence({r.MinRows}), {Record(r)})" : Record(r))})"));
         if (ListForm) onVisible.AddRange(Repeats().Select(LoadRows));
         foreach (var g in collapsedGroups) onVisible.Add($"Set(varShut_{g}, true)");
+        // Buttons' clicks start unclicked each time the form opens (rule-event-click, fix183).
+        foreach (var id in Clicked()) onVisible.Add($"Set({ClickVar(id)}, false)");
         if (ListForm && Paged) ToTop(screen);
         if (ListForm) StudioNames(screen, onVisible);
         var body = new StringBuilder();
@@ -41463,7 +41853,7 @@ public sealed partial class PowerAppsYaml
         if (Browse)
         {
             var (bc, bv) = BrowseScreen();
-            var bsb = new StringBuilder("Screens:\n  BrowseScreen:\n    Properties:\n      Fill: =RGBA(255, 255, 255, 1)\n");
+            var bsb = new StringBuilder("Screens:\n  BrowseScreen:\n    Properties:\n      Fill: =RGBA(243, 242, 241, 1)\n");
             if (bv.Length > 0) Formula(bsb, 6, "OnVisible", bv);
             bsb.Append("    Children:\n");
             foreach (var y in bc) Render(bsb, y, 6);
@@ -41474,7 +41864,7 @@ public sealed partial class PowerAppsYaml
         if (Paged) start.Add("Set(varPage, 1)");
         if (!ListForm) start.Add("Set(varSubmitted, false)");
         if (groups) start.Insert(0, "Set(varMyGroups, \";\")");
-        if (!ListForm) start.AddRange(Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))).Select(r => $"ClearCollect({Col(r)}, {Record(r)})"));
+        if (!ListForm) start.AddRange(Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))).Select(r => $"ClearCollect({Col(r)}, {(r.MinRows > 1 && Inner(r).Count == 0 && !rowOf.ContainsKey(r) ? $"ForAll(Sequence({r.MinRows}), {Record(r)})" : Record(r))})"));
         var app = new StringBuilder("App:\n  Properties:\n    Theme: =PowerAppsTheme\n");
         if (start.Count > 0) Formula(app, 4, "OnStart", string.Join(";\n", start));
         if (Browse) Formula(app, 4, "StartScreen", LinkStart);
@@ -41531,12 +41921,21 @@ public sealed partial class PowerAppsYaml
 
 
     /// <summary>A choice input's picks (a table of Value): a combo box's SelectedItems, or the ticked checkboxes.</summary>
-    string Picks(NxControl c) => Boxes(c) ? Ticked(c) : $"inp_{names[c]}.SelectedItems";
+    string Picks(NxControl c) => Boxes(c) ? Ticked(c) : forcedMulti.Contains(c) ? $"If(IsBlank(inp_{names[c]}.Selected.Value), Table(), Table({{Value: inp_{names[c]}.Selected.Value}}))" : $"inp_{names[c]}.SelectedItems";
 
-    bool MultiColumn(NxControl c) => ListForm && !rowOf.ContainsKey(c) && c.Column is not null && !TextBacked(c) && !LookupAsText(c) && (c.Kind == NxControlKind.MultiChoice || c.Multi && c.Kind is NxControlKind.Person or NxControlKind.Lookup or NxControlKind.Choice);
+    readonly HashSet<NxControl> forcedMulti = new();
+
+    bool MultiColumn(NxControl c) => ListForm && !rowOf.ContainsKey(c) && c.Column is not null && !TextBacked(c) && !LookupAsText(c) && (c.Kind == NxControlKind.MultiChoice || forcedMulti.Contains(c) || c.Multi && c.Kind is NxControlKind.Person or NxControlKind.Lookup or NxControlKind.Choice);
 
     /// <summary>Columns of several values and what saves them: Patch'd onto the saved item (frmMain.OnSuccess).</summary>
     readonly List<(string Column, string Value)> savedAfter = new();
+
+    /// <summary>
+    /// Each column once: a column several controls fill (Nintex shows one or another by the request's type) gets the first
+    /// one's picks that has any (fix183: "A field named 'Line of Business' was specified more than once", Patch refused).
+    /// </summary>
+    IEnumerable<(string Column, string Value)> SavedAfter() => savedAfter.GroupBy(x => x.Column, StringComparer.OrdinalIgnoreCase)
+        .Select(g => (g.Key, Enumerable.Reverse(g.Select(x => x.Value).Distinct().ToList()).Aggregate((later, v) => $"If(!IsEmpty({v}), {v}, {later})")));
 
     IEnumerable<NxControl> Repeats() => form.Controls().Where(c => c.Kind == NxControlKind.Repeating && !rowOf.ContainsKey(c));
 
@@ -41560,7 +41959,11 @@ public sealed partial class PowerAppsYaml
             // (The page's title is in the steps across the top: not again as a card in the form, fix168. Vertical pages: each
             // page's title down the form, its fields under it while it's open, fix173.)
             if (Vertical) cards.Add(PageHeadCard(p));
-            foreach (var row in page.Rows) foreach (var c in row) cards.AddRange(CardsFor(c, onPage));
+            foreach (var row in page.Rows)
+            {
+                foreach (var c in row) cards.AddRange(CardsFor(c, onPage));
+                if (Filler(row, onPage) is { } pad) cards.Add(pad);
+            }
         }
         // As the form of its own: side-by-side fields of a repeating section's row may shrink to fit (else Studio's own
         // minimum widths push a row's last fields, and its Remove button, past the right edge).
@@ -41569,6 +41972,7 @@ public sealed partial class PowerAppsYaml
         foreach (var card in cards) Adorn(card);
         foreach (var card in cards) Times(card);
         foreach (var card in cards) FillIns(card);
+        foreach (var card in cards) DropDowns(card);
         foreach (var card in cards) Settle(card);
         // SharePoint lists require Title. A form with no field saving to it ("Field 'Title' is required" on Submit) gets a
         // card that isn't shown: it keeps an item's own Title, and gives a new one the form's name and when it was saved.
@@ -41597,9 +42001,9 @@ public sealed partial class PowerAppsYaml
             ("Item", "With({pid: Value(Coalesce(Param(\"ID\"), Param(\"id\"), Param(\"Id\")))}, If(!IsBlank(varItem), varItem, !IsBlank(pid), LookUp(" + DataSource + ", " + KeyIs("pid") + "), Defaults(" + DataSource + ")))"),
             ("DefaultMode", "If(IsBlank(varItem) && IsBlank(Coalesce(Param(\"ID\"), Param(\"id\"), Param(\"Id\"))), FormMode.New, FormMode.Edit)"),
             ("X", "0"), ("Y", Paged && !Vertical ? (60 + StepBarHeight).ToString(CultureInfo.InvariantCulture) : "60"), ("Width", "Parent.Width"), ("Height", Paged && !Vertical ? $"Parent.Height - {130 + StepBarHeight}" : "Parent.Height - 130"),
-            ("OnSuccess", (savedAfter.Count > 0 ? $"Patch({DataSource}, Self.LastSubmit, {{{string.Join(", ", savedAfter.Select(x => $"{Quote(x.Column)}: {x.Value}"))}}}); " : "") + "Notify(\"Record saved successfully\", NotificationType.Success); Set(varItem, Self.LastSubmit); " + (Browse && !StaysAfterSave ? "ViewForm(Self); Back()" : "EditForm(Self)") + (Paged ? "; Set(varPage, 1)" : "")),
+            ("OnSuccess", (savedAfter.Count > 0 ? $"Patch({DataSource}, Self.LastSubmit, {{{string.Join(", ", SavedAfter().Select(x => $"{Quote(x.Column)}: {x.Value}"))}}}); " : "") + "Notify(\"Record saved successfully\", NotificationType.Success); Set(varItem, Self.LastSubmit); " + (Browse && !StaysAfterSave ? "ViewForm(Self); Back()" : "EditForm(Self)") + (Paged ? "; Set(varPage, 1)" : "")),
             // A save SharePoint refuses (a required column, a permission, the connector): its error said (fix170).
-            ("OnFailure", "Notify(Coalesce(Self.Error, \"The record couldn't be saved.\"), NotificationType.Error)"),
+            ("OnFailure", PageOfError() + "Notify(Coalesce(Self.Error, \"The record couldn't be saved.\"), NotificationType.Error)"),
         }, Children: cards));
         if (Paged && !Vertical)
         {
@@ -41670,30 +42074,85 @@ public sealed partial class PowerAppsYaml
     /// <summary>BrowseScreen's controls (<see cref="Browse"/>) and its OnVisible (a link to an item, ?ID=5, opens the form at once).</summary>
     (List<Y> Controls, string OnVisible) BrowseScreen()
     {
+        // The list's items as a table on a white card (fix183, as the client's own browse screens): its title, a search box
+        // and + New, the column titles in small capitals over a line, a row per item with its first columns, an eye to view
+        // it and a pencil to edit it.
+        var cols = BrowseColumns();
+        var n = Math.Max(1, cols.Count);
+        var go = Paged ? "; Set(varPage, 1)" : "";
+        var navy = TitleFill;
+        var first = cols.FirstOrDefault(x => x.Search is not null);
+        var search = first.Search is { } sf ? $"StartsWith({sf}, txtBrowseSearch.Text)" : "StartsWith(Title, txtBrowseSearch.Text)";
         var items = new List<Y>
         {
-            new("lblBrowseTitle", Label, Props: TitleProps(("X", "0"), ("Y", "0"), ("Width", "Parent.Width"))),
-            new("btnBrowseNew", Button, Props: new() { ("Text", "\"New\""), ("OnSelect", "Set(varItem, Blank()); NewForm(frmMain); Navigate(FormScreen)" + (Paged ? "; Set(varPage, 1)" : "")),
-                ("X", "Parent.Width - 130"), ("Y", "10"), ("Width", "110"), ("Height", "40") }),
-            new("txtBrowseSearch", TextInput, Props: new() { ("HintText", "\"Search by title\""), ("Default", "\"\""), ("X", "20"), ("Y", "75"), ("Width", "Min(400, Parent.Width - 40)"), ("Height", "40") }),
-            new("galItems", Gallery, Variant: "Vertical", Props: new()
-            {
-                ("Items", $"Sort(Filter({DataSource}, IsBlank(txtBrowseSearch.Text) || StartsWith(Title, txtBrowseSearch.Text)), ID, SortOrder.Descending)"),
-                ("TemplateSize", "64"), ("TemplatePadding", "0"), ("X", "20"), ("Y", "125"), ("Width", "Parent.Width - 40"), ("Height", "Parent.Height - 145"),
-                ("OnSelect", "Set(varItem, ThisItem); ViewForm(frmMain); Navigate(FormScreen)" + (Paged ? "; Set(varPage, 1)" : "")),
-            }, Children: new()
-            {
-                new("lblItemTitle", Label, Props: new() { ("Text", "Coalesce(ThisItem.Title, \"(no title)\")"), ("X", "16"), ("Y", "6"), ("Width", "Parent.TemplateWidth - 120"), ("Height", "30"), ("Size", "14"), ("FontWeight", "FontWeight.Semibold") }),
-                new("lblItemWhen", Label, Props: new() { ("Text", "\"Changed \" & Text(ThisItem.Modified, DateTimeFormat.ShortDateTime) & \" by \" & ThisItem.Editor.DisplayName"), ("X", "16"), ("Y", "34"), ("Width", "Parent.TemplateWidth - 120"), ("Height", "24"), ("Size", "11"), ("Color", "RGBA(100, 100, 100, 1)") }),
-                new("icoItemEdit", Icon, Props: new() { ("Icon", "Icon.Edit"), ("OnSelect", "Set(varItem, ThisItem); EditForm(frmMain); Navigate(FormScreen)" + (Paged ? "; Set(varPage, 1)" : "")), ("Tooltip", "\"Edit\""),
-                    ("X", "Parent.TemplateWidth - 90"), ("Y", "14"), ("Width", "36"), ("Height", "36") }),
-                new("icoItemOpen", Icon, Props: new() { ("Icon", "Icon.ChevronRight"), ("OnSelect", "Select(Parent)"), ("X", "Parent.TemplateWidth - 46"), ("Y", "14"), ("Width", "36"), ("Height", "36") }),
-                new("lnItem", Label, Props: new() { ("Text", "\"\""), ("Fill", "RGBA(225, 225, 225, 1)"), ("X", "0"), ("Y", "63"), ("Width", "Parent.TemplateWidth"), ("Height", "1") }),
-            }),
+            new("rectBrowsePanel", Label, Props: new() { ("Text", "\"\""), ("Fill", "RGBA(255, 255, 255, 1)"), ("BorderColor", "RGBA(225, 223, 221, 1)"), ("BorderThickness", "1"),
+                ("X", "(Parent.Width - Self.Width) / 2"), ("Y", "20"), ("Width", "Min(1200, Parent.Width - 40)"), ("Height", "Parent.Height - 40") }),
+            new("lblBrowseTitle", Label, Props: new() { ("Text", Str(form.List ?? form.Name)), ("X", "rectBrowsePanel.X + 32"), ("Y", "rectBrowsePanel.Y + 20"), ("Width", "rectBrowsePanel.Width - 64"),
+                ("Height", "40"), ("Size", "18"), ("FontWeight", "FontWeight.Bold"), ("Color", "RGBA(32, 31, 30, 1)") }),
+            new("txtBrowseSearch", TextInput, Props: new() { ("HintText", Str($"Search by {(first.Title ?? "title").ToLowerInvariant()}...")), ("Default", "\"\""), ("X", "rectBrowsePanel.X + 32"), ("Y", "rectBrowsePanel.Y + 70"),
+                ("Width", "Min(480, rectBrowsePanel.Width - 220)"), ("Height", "36"), ("Size", "11"), ("BorderColor", "RGBA(138, 136, 134, 1)"), ("FocusedBorderThickness", "1"),
+                ("RadiusTopLeft", "2"), ("RadiusTopRight", "2"), ("RadiusBottomLeft", "2"), ("RadiusBottomRight", "2") }),
+            new("btnBrowseNew", Button, Props: new() { ("Text", "\"+ New\""), ("OnSelect", "Set(varItem, Blank()); NewForm(frmMain); Navigate(FormScreen)" + go),
+                ("X", "rectBrowsePanel.X + rectBrowsePanel.Width - 32 - Self.Width"), ("Y", "rectBrowsePanel.Y + 70"), ("Width", "120"), ("Height", "36"), ("Size", "11"), ("FontWeight", "FontWeight.Semibold"),
+                ("Fill", navy), ("Color", "RGBA(255, 255, 255, 1)"), ("HoverFill", $"ColorFade({navy}, -15%)"), ("PressedFill", $"ColorFade({navy}, -25%)"), ("BorderThickness", "0"),
+                ("RadiusTopLeft", "2"), ("RadiusTopRight", "2"), ("RadiusBottomLeft", "2"), ("RadiusBottomRight", "2") }),
         };
+        for (var i = 0; i < cols.Count; i++)
+            items.Add(new($"lblBrowseHead{i + 1}", Label, Props: new() { ("Text", Str(cols[i].Title.ToUpperInvariant())), ("X", $"galItems.X + 6 + {i} * (galItems.Width - 110) / {n}"), ("Y", "rectBrowsePanel.Y + 122"),
+                ("Width", $"(galItems.Width - 110) / {n} - 8"), ("Height", "24"), ("Size", "9"), ("FontWeight", "FontWeight.Semibold"), ("Color", "RGBA(96, 94, 92, 1)"), ("Wrap", "false") }));
+        items.Add(new("rectBrowseLine", Label, Props: new() { ("Text", "\"\""), ("Fill", "RGBA(32, 31, 30, 1)"), ("X", "galItems.X"), ("Y", "rectBrowsePanel.Y + 148"), ("Width", "galItems.Width"), ("Height", "1") }));
+        var cells = new List<Y>();
+        for (var i = 0; i < cols.Count; i++)
+            cells.Add(new($"lblItemCol{i + 1}", Label, Props: new() { ("Text", cols[i].Value), ("X", $"6 + {i} * (Parent.TemplateWidth - 110) / {n}"), ("Y", "0"), ("Width", $"(Parent.TemplateWidth - 110) / {n} - 8"),
+                ("Height", "Parent.TemplateHeight - 1"), ("Size", "10.5"), ("Color", "RGBA(32, 31, 30, 1)"), ("Wrap", "false") }));
+        if (cols.Count == 0)
+            cells.Add(new("lblItemCol1", Label, Props: new() { ("Text", "Coalesce(ThisItem.Title, \"—\")"), ("X", "6"), ("Y", "0"), ("Width", "Parent.TemplateWidth - 120"), ("Height", "Parent.TemplateHeight - 1"), ("Size", "10.5") }));
+        cells.Add(new("icoItemView", Icon, Props: new() { ("Icon", "Icon.View"), ("OnSelect", "Set(varItem, ThisItem); ViewForm(frmMain); Navigate(FormScreen)" + go), ("Tooltip", "\"View\""),
+            ("X", "Parent.TemplateWidth - 84"), ("Y", "(Parent.TemplateHeight - 32) / 2"), ("Width", "32"), ("Height", "32"), ("PaddingLeft", "6"), ("PaddingRight", "6"), ("PaddingTop", "6"), ("PaddingBottom", "6"), ("Color", "RGBA(96, 94, 92, 1)") }));
+        cells.Add(new("icoItemEdit", Icon, Props: new() { ("Icon", "Icon.Edit"), ("OnSelect", "Set(varItem, ThisItem); EditForm(frmMain); Navigate(FormScreen)" + go), ("Tooltip", "\"Edit\""),
+            ("X", "Parent.TemplateWidth - 46"), ("Y", "(Parent.TemplateHeight - 32) / 2"), ("Width", "32"), ("Height", "32"), ("PaddingLeft", "6"), ("PaddingRight", "6"), ("PaddingTop", "6"), ("PaddingBottom", "6"), ("Color", "RGBA(96, 94, 92, 1)") }));
+        cells.Add(new("lnItem", Label, Props: new() { ("Text", "\"\""), ("Fill", "RGBA(237, 235, 233, 1)"), ("X", "0"), ("Y", "Parent.TemplateHeight - 1"), ("Width", "Parent.TemplateWidth"), ("Height", "1") }));
+        items.Add(new("galItems", Gallery, Variant: "Vertical", Props: new()
+        {
+            ("Items", $"Sort(Filter({DataSource}, IsBlank(txtBrowseSearch.Text) || {search}), ID, SortOrder.Descending)"),
+            ("TemplateSize", "52"), ("TemplatePadding", "0"), ("X", "rectBrowsePanel.X + 32"), ("Y", "rectBrowsePanel.Y + 150"), ("Width", "rectBrowsePanel.Width - 64"), ("Height", "rectBrowsePanel.Height - 170"),
+            ("OnSelect", "Set(varItem, ThisItem); ViewForm(frmMain); Navigate(FormScreen)" + go),
+        }, Children: cells));
         // A link naming an item (?ID=5) opens on the form through App.StartScreen (LinkStart): Studio refuses Navigate in a
         // screen's OnVisible ("Navigate cannot be used here", fix172). FormScreen reads the ID itself when it opens.
         return (items, "");
+    }
+
+    /// <summary>
+    /// The browse screen's columns: the form's first five fields kept in the list's columns that show as one short value
+    /// (text, number, choice, person, lookup, date, yes/no), each as text ("—" when empty); the first text one is searched.
+    /// </summary>
+    List<(string Title, string Value, string? Search)> BrowseColumns()
+    {
+        var list = new List<(string, string, string?)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in form.Controls())
+        {
+            if (list.Count == 5) break;
+            if (c.Column is not { } col || rowOf.ContainsKey(c) || !seen.Add(col) || c.Multi || c.Kind == NxControlKind.MultiChoice || forcedMulti.Contains(c)) continue;
+            var x = $"ThisItem.{Quote(col)}";
+            const string dash = "\"—\"";
+            string? v = c.Kind switch
+            {
+                NxControlKind.Text or NxControlKind.Email => $"Coalesce({x}, {dash})",
+                NxControlKind.Number or NxControlKind.Currency => $"If(IsBlank({x}), {dash}, Text({x}))",
+                NxControlKind.Choice when c.TextColumn || TextBacked(c) => $"Coalesce({x}, {dash})",
+                NxControlKind.Choice when !c.Terms => $"Coalesce({x}.Value, {dash})",
+                NxControlKind.Person when !TextBacked(c) => $"Coalesce({x}.DisplayName, {dash})",
+                NxControlKind.Lookup when !TextBacked(c) && !LookupAsText(c) => $"Coalesce({x}.Value, {dash})",
+                NxControlKind.Date or NxControlKind.DateTime => $"If(IsBlank({x}), {dash}, Text({x}, \"mm/dd/yyyy\"))",
+                NxControlKind.YesNo => $"If(IsBlank({x}), {dash}, If({x}, \"Yes\", \"No\"))",
+                _ => null,
+            };
+            if (v is null) continue;
+            list.Add((c.Title.Length > 0 ? c.Title : col, v, c.Kind is NxControlKind.Text or NxControlKind.Email ? Quote(col) : null));
+        }
+        return list;
     }
 
     /// <summary>The screen the app opens on: the form when its link names an item (?ID=5), else the list's items.</summary>
@@ -41759,6 +42218,8 @@ public sealed partial class PowerAppsYaml
                 }
                 if (!c.NoHeader) yield return GroupBar(c, outer, open);
                 foreach (var row in c.Rows)
+                {
+                    if (Filler(row, inner) is { } gpad) { foreach (var x in row) foreach (var y in CardsFor(x, inner)) { if (!c.NoHeader && y.Control == Card) cardGroup.TryAdd(y.Name, gn); yield return y; } yield return gpad; continue; }
                     foreach (var x in row)
                         foreach (var y in CardsFor(x, inner))
                         {
@@ -41769,6 +42230,7 @@ public sealed partial class PowerAppsYaml
                             if (!c.NoHeader && y.Control == Card) cardGroup.TryAdd(y.Name, gn);
                             yield return y;
                         }
+                }
                 yield break;
             }
             case NxControlKind.Label when c.AddToList is { } addTo && (c.AddFields.Count > 0 || form.SiteUrl is { Length: > 0 }):
@@ -41783,10 +42245,36 @@ public sealed partial class PowerAppsYaml
                 var bprops = new List<(string, string)> { ("DataField", "\"\""), ("Width", $"(Parent.Width - 20) / 12 * {c.Span}"), ("Height", "64") };
                 if (And(outer, Visible(c)) is { } bv) bprops.Add(("Visible", bv));
                 var text = NacFormReader.Plain(c.Html ?? c.Title);
-                var bp = new List<(string, string)> { ("Text", Str(text)), ("OnSelect", c.LinkUrl is { } lu ? $"Launch({Str(lu)})" : "false"), ("X", "20"), ("Y", "12"),
-                    ("Width", ButtonWidth(text)), ("Height", "40") };
-                bp.AddRange(Outlined());
-                if (c.LinkUrl is null) Note(c, "A button: Nintex's opened something the export doesn't name; set its OnSelect (Launch(\"…\") for a page).");
+                // Nintex's own look for it (its settings, else the form theme's buttons'): colours, border, corners, font, size, hover (fix182).
+                var st = new Dictionary<string, string>(form.ButtonStyle, StringComparer.OrdinalIgnoreCase);
+                foreach (var (k, v) in c.Style) st[k] = v;
+                var bh = st.TryGetValue("Height", out var sh) && double.TryParse(sh, NumberStyles.Float, CultureInfo.InvariantCulture, out var shv) ? (int)Math.Clamp(shv, 24, 120) : 40;
+                var fsz = st.TryGetValue("Size", out var ss) ? ss : "13";
+                var bw = st.TryGetValue("Width", out var sw) && double.TryParse(sw, NumberStyles.Float, CultureInfo.InvariantCulture, out var swv) ? ((int)Math.Clamp(swv, 60, 1200)).ToString(CultureInfo.InvariantCulture)
+                    : Math.Max(120, TextWidth(text, double.Parse(fsz, CultureInfo.InvariantCulture)) + 56).ToString(CultureInfo.InvariantCulture);
+                bprops[2] = ("Height", (bh + 24).ToString(CultureInfo.InvariantCulture));
+                // A button rules wait for (rule-event-click): its click sets their variable (fix183: "Add Member" did nothing).
+                var clicks = Clicked();
+                var click = clicks.Contains(c.Id) ? ClickVar(c.Id) : clicks.Contains(c.Name) ? ClickVar(c.Name) : null;
+                // (A page on the site, /sites/…: with its host, Launch needs a whole address, fix184.)
+                var link = c.LinkUrl is { } lu0 && lu0.StartsWith('/') && form.SiteUrl is { Length: > 0 } su0 && Uri.TryCreate(su0, UriKind.Absolute, out var siteUri) ? siteUri.GetLeftPart(UriPartial.Authority) + lu0 : c.LinkUrl;
+                var onSelect = string.Join("; ", new[] { click is not null ? $"Set({click}, true)" : null, link is { } lu ? $"Launch({Str(lu)})" : null }.Where(x => x is not null));
+                var bp = new List<(string, string)> { ("Text", Str(text)), ("OnSelect", onSelect.Length > 0 ? onSelect : "false"), ("X", "20"), ("Y", "12"),
+                    ("Width", $"Min({bw}, Parent.Width - 40)"), ("Height", bh.ToString(CultureInfo.InvariantCulture)), ("Size", fsz) };
+                var look = Outlined().ToDictionary(x => x.Item1, x => x.Item2);
+                if (st.TryGetValue("Fill", out var sf)) { look["Fill"] = sf; look["PressedFill"] = $"ColorFade({sf}, -15%)"; }
+                if (st.TryGetValue("Color", out var sc)) { look["Color"] = sc; look["HoverColor"] = sc; }
+                if (st.TryGetValue("BorderColor", out var sbc)) look["BorderColor"] = sbc;
+                if (st.TryGetValue("BorderThickness", out var sbt)) look["BorderThickness"] = sbt;
+                if (st.TryGetValue("HoverFill", out var shf)) look["HoverFill"] = shf;
+                else if (st.ContainsKey("Fill") || st.ContainsKey("Color")) look["HoverFill"] = $"ColorFade({look["Fill"]}, -8%)";
+                if (st.TryGetValue("HoverColor", out var shc)) look["HoverColor"] = shc;
+                if (st.TryGetValue("HoverBorderColor", out var shb)) look["HoverBorderColor"] = shb;
+                if (st.TryGetValue("Radius", out var sr)) foreach (var corner in new[] { "RadiusTopLeft", "RadiusTopRight", "RadiusBottomLeft", "RadiusBottomRight" }) look[corner] = sr;
+                bp.AddRange(look.Select(x => (x.Key, x.Value)));
+                if (st.TryGetValue("Font", out var sfont)) bp.Add(("Font", Str(sfont)));
+                if (st.ContainsKey("Bold")) bp.Add(("FontWeight", "FontWeight.Semibold"));
+                if (c.LinkUrl is null && click is null) Note(c, "A button: Nintex's opened something the export doesn't name; set its OnSelect (Launch(\"…\") for a page).");
                 yield return new Y($"dc_{bn}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: bprops, Children: new() { new Y($"btn_{bn}", Button, Props: bp) });
                 yield break;
             }
@@ -41794,13 +42282,17 @@ public sealed partial class PowerAppsYaml
             {
                 // Its picture (fix180: the card showed "Image 1"). A picture kept in SharePoint shows to people signed in to it.
                 var inn = names[c];
-                var h = c.ImageHeight > 0 ? Math.Min(c.ImageHeight, 600) : 120;
+                // As big as Nintex shows it: its width (pixels, or a share of the cell) and height, where Nintex puts it (left,
+                // centre, right); a picture with no size at most 80 high (fix182: a logo filled the form's width, 180 high).
+                var h = c.ImageHeight > 0 ? Math.Min(c.ImageHeight, 600) : 80;
+                var iw = c.ImageWidth is { } wv ? wv.EndsWith('%') ? $"(Parent.Width - 40) * {wv.TrimEnd('%')} / 100" : $"Min({wv}, Parent.Width - 40)" : "Parent.Width - 40";
+                var ix = c.ImageWidth is null || c.ImageAlign is null or "left" ? "20" : c.ImageAlign == "right" ? $"Parent.Width - 20 - Self.Width" : "(Parent.Width - Self.Width) / 2";
                 var iprops = new List<(string, string)> { ("DataField", "\"\""), ("Width", $"(Parent.Width - 20) / 12 * {c.Span}"), ("Height", (h + 12).ToString(CultureInfo.InvariantCulture)) };
                 if (And(outer, Visible(c)) is { } iv) iprops.Add(("Visible", iv));
                 var url = img.StartsWith('/') && form.SiteUrl is { Length: > 0 } su ? new Uri(su).GetLeftPart(UriPartial.Authority) + img : img;
                 yield return new Y($"dc_{inn}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: iprops, Children: new()
                 {
-                    new Y($"img_{inn}", "Image", Props: new() { ("Image", Str(url)), ("ImagePosition", "ImagePosition.Fit"), ("X", "20"), ("Y", "6"), ("Width", "Parent.Width - 40"),
+                    new Y($"img_{inn}", "Image", Props: new() { ("Image", Str(url)), ("ImagePosition", "ImagePosition.Fit"), ("AccessibleLabel", Str(c.Title)), ("X", ix), ("Y", "6"), ("Width", iw),
                         ("Height", h.ToString(CultureInfo.InvariantCulture)) }),
                 });
                 yield break;
@@ -41812,6 +42304,13 @@ public sealed partial class PowerAppsYaml
                 yield return HeaderCard(c.Html ?? c.Title, c.Span, html: true, ctl: c, outer: outer);
                 yield break;
             case NxControlKind.Attachments:
+                // One Attachments card: an item has one set of files (fix184: several cards on {Attachments}, each saving its own).
+                if (ListForm && form.Dataverse is null && firstAttachments is { } first && !ReferenceEquals(first, c))
+                {
+                    Note(c, $"Another file upload: a SharePoint item has one set of attachments, so its files are attached in “{first.Title}” (one Attachments box).");
+                    yield break;
+                }
+                if (ListForm && form.Dataverse is null) firstAttachments ??= c;
                 yield return AttachmentsCard(c, outer);
                 yield break;
             case NxControlKind.ListView:
@@ -41916,7 +42415,7 @@ public sealed partial class PowerAppsYaml
     IEnumerable<Y> UnboundCard(NxControl c, string? outer)
     {
         var n = names[c];
-        var (variant, input, update, height) = Input(c, Computed(c) ?? Default(c), list: false);
+        var (variant, input, update, height) = Input(c, Computed(c, Default(c)) ?? Default(c), list: false);
         if (input.Control == CheckBox) height -= 30;   // its label is its own (the card's title hides)
         var props = new List<(string, string)>
         {
@@ -42023,7 +42522,13 @@ public sealed partial class PowerAppsYaml
         {
             // Right after the title as drawn (its letters at the title's size, and the * when required), not a guess from the
             // name's length that landed on the text or far from it (fix178).
-            var tw = TextWidth(c.Title, Compact ? 10.5 : 13) + 6 + (input.Control == CheckBox ? (Compact ? 30 : 38) : 0);   // (a checkbox's title is after its box)
+            // (A checkbox's title is after its box, its size set below, and the gap Power Apps leaves; fix182: the (i) sat on the title's last letter.)
+            var tw = (int)Math.Ceiling(TextWidth(c.Title, Compact ? 10.5 : 13) * 1.05) + 8 + (input.Control == CheckBox ? (Compact ? 17 + 16 : 20 + 18) : 0);
+            if (input.Control == CheckBox)
+            {
+                static void SetP(Y y, string k, string v) { var i = y.Props.FindIndex(p => p.Item1 == k); if (i >= 0) y.Props[i] = (k, v); else y.Props.Add((k, v)); }
+                SetP(input, "CheckboxSize", Compact ? "17" : "20"); SetP(input, "PaddingLeft", "0");
+            }
             kids.Add(new Y($"tip_{n}", Icon, Props: new() { ("Icon", "Icon.Information"), ("Tooltip", Str(NacFormReader.Plain(tip))),
                 ("X", $"Min(Parent.Width - 40, 30 + {tw} + If(Parent.Required, 14, 0))"), ("Y", "15"), ("Width", "20"), ("Height", "20"),
                 ("Color", "RGBA(50, 50, 50, 1)") }));
@@ -42040,6 +42545,41 @@ public sealed partial class PowerAppsYaml
     };
 
     /// <summary>The list's Attachments field: SharePoint's own card (files open, are added and removed, and save with the item).</summary>
+    /// <summary>
+    /// An empty card filling the rest of a row that doesn't fill Nintex's 12 columns, so the next row starts on a line of its
+    /// own (fix184: the form flowed the next row's fields up beside it). Rows of fields only (a group or section is its own).
+    /// </summary>
+    Y? Filler(List<NxControl> row, string? visible)
+    {
+        if (row.Count == 0 || row.Any(c => c.Kind is NxControlKind.Section or NxControlKind.Repeating or NxControlKind.ListView)) return null;
+        var rest = 12 - row.Sum(c => Math.Clamp(c.Span, 1, 12));
+        if (rest <= 0) return null;
+        var props = new List<(string, string)> { ("DataField", "\"\""), ("DisplayName", "\"\""), ("Width", $"(Parent.Width - 20) / 12 * {rest}"), ("Height", "1") };
+        if (visible is not null) props.Add(("Visible", visible));
+        return new Y($"dc_pad{++fillers}", Card, Variant: "ClassicTextualEdit", IsLocked: false, Props: props, Children: new());
+    }
+    int fillers;
+
+    /// <summary>
+    /// A form of pages: a save refused for a required field opens the first page holding one that isn't valid (fix184: its
+    /// message sat on a page nobody was looking at).
+    /// </summary>
+    string PageOfError()
+    {
+        if (!Paged || Vertical) return "";
+        var parts = new List<string>();
+        for (var p = 0; p < form.Pages.Count; p++)
+        {
+            var cards = form.Pages[p].Rows.SelectMany(r => r).SelectMany(c => c.All())
+                .Where(c => c.Column is not null && !rowOf.ContainsKey(c) && c.Kind is not (NxControlKind.Section or NxControlKind.Repeating or NxControlKind.Label) && !MultiColumn(c) && Required(c) is not null && names.ContainsKey(c))
+                .Select(c => $"!dc_{names[c]}.Valid").Distinct().Take(60).ToList();
+            if (cards.Count > 0) { parts.Add(cards.Count == 1 ? cards[0] : "Or(" + string.Join(", ", cards) + ")"); parts.Add($"Set(varPage, {p + 1})"); }
+        }
+        return parts.Count == 0 ? "" : $"If({string.Join(", ", parts)}); ";
+    }
+
+    NxControl? firstAttachments;
+
     Y AttachmentsCard(NxControl c, string? outer)
     {
         var n = names[c];
@@ -42055,18 +42595,23 @@ public sealed partial class PowerAppsYaml
             };
             if (And(outer, Visible(c)) is { } fv) fprops.Add(("Visible", fv));
             fprops.Add(("DisplayMode", ReadOnly(c) is { } fro ? $"If({fro}, DisplayMode.View, Parent.DisplayMode)" : "Parent.DisplayMode"));
-            return new Y($"dc_{n}", Card, Variant: "ClassicAttachmentsEdit", IsLocked: false, Props: fprops, Children: CardKids(n, new($"inp_{n}", Attach, Props: new() { ("Items", "If(IsBlank(Parent.Default), Table(), Table({DisplayName: Parent.Default.FileName, Value: Parent.Default.Value}))"), ("MaxAttachments", "1"), ("AddAttachmentText", "\"Attach file\""), ("NoAttachmentsText", "\"There is no file.\""), ("MaxAttachmentsText", "\"Remove the file to attach another.\""), ("AccessibleLabel", "Parent.DisplayName"), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "120"), ("DisplayMode", "Parent.DisplayMode") }), 168));
+            return new Y($"dc_{n}", Card, Variant: "ClassicAttachmentsEdit", IsLocked: false, Props: fprops, Children: CardKids(n, new($"inp_{n}", Attach, Props: new() { ("Items", "If(IsBlank(Parent.Default), Table(), Table({DisplayName: Parent.Default.FileName, Value: Parent.Default.Value}))"), ("MaxAttachments", "1"), ("AddAttachmentText", "\"Attach file\""), ("NoAttachmentsText", "\"There is no file.\""), ("MaxAttachmentsText", "\"Remove the file to attach another.\""), ("AccessibleLabel", "Parent.DisplayName"), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "120"), ("FocusedBorderThickness", "0"), ("DisplayMode", "Parent.DisplayMode") }), 168));
         }
         var props = new List<(string, string)>
         {
             ("DataField", "\"{Attachments}\""), ("Default", "ThisItem.Attachments"), ("DisplayName", Str(c.Title.Length > 0 ? c.Title : "Attachments")),
-            ("Required", Required(c) ?? "false"), ("Update", $"inp_{n}.Attachments"), ("Width", $"(Parent.Width - 20) / 12 * {c.Span}"), ("Height", "250"),
+            ("Required", Required(c) ?? "false"), ("Update", $"inp_{n}.Attachments"), ("Width", $"(Parent.Width - 20) / 12 * {c.Span}"), ("Height", "220"),
         };
         if (And(outer, Visible(c)) is { } vis) props.Add(("Visible", vis));
         props.Add(("DisplayMode", ReadOnly(c) is { } ro ? $"If({ro}, DisplayMode.View, Parent.DisplayMode)" : "Parent.DisplayMode"));
         if (c.Column is { } col && !col.Equals("Attachments", StringComparison.OrdinalIgnoreCase))
             Note(c, $"Nintex bound it to “{col}”; the app uses the list's Attachments (files are kept with the item, as SharePoint does).");
-        return new Y($"dc_{n}", Card, Variant: "ClassicAttachmentsEdit", IsLocked: false, Props: props, Children: CardKids(n, new($"inp_{n}", Attach, Props: new() { ("Items", "Parent.Default"), ("MaxAttachments", "10"), ("AddAttachmentText", "\"Attach file\""), ("NoAttachmentsText", "\"There is nothing attached.\""), ("AccessibleLabel", "Parent.DisplayName"), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "170"), ("DisplayMode", "Parent.DisplayMode") }), 218));
+        return new Y($"dc_{n}", Card, Variant: "ClassicAttachmentsEdit", IsLocked: false, Props: props, Children: CardKids(n, new($"inp_{n}", Attach, Props: new() { ("Items", "Parent.Default"), ("MaxAttachments", "10"), ("AddAttachmentText", "\"Select files\""), ("NoAttachmentsText", "\"Drag files here or\""), ("AccessibleLabel", "Parent.DisplayName"), ("X", "30"), ("Y", "40"), ("Width", "Parent.Width - 60"), ("Height", "140"), ("FocusedBorderThickness", "0"),
+            // Nintex's box: a dashed border, "Drag files here or" and its button in the middle (fix183).
+            ("BorderStyle", "BorderStyle.Dashed"), ("BorderThickness", "1"), ("BorderColor", "RGBA(138, 136, 134, 1)"), ("Fill", "RGBA(255, 255, 255, 1)"),
+            ("NoAttachmentsPaddingLeft", "Max(12, (Self.Width - 140) / 2)"), ("AddAttachmentPaddingLeft", "Max(12, (Self.Width - 110) / 2)"), ("NoAttachmentsColor", "RGBA(50, 50, 50, 1)"),
+            ("AddAttachmentColor", TitleFill), ("DropTargetBorderStyle", "BorderStyle.Dashed"), ("DropTargetBorderColor", TitleFill), ("DropTargetBackgroundColor", "RGBA(243, 242, 241, 1)"),
+            ("DisplayMode", "Parent.DisplayMode") }), 188));
     }
 
     List<NxListSpec>? viewSpecs;
@@ -42162,35 +42707,49 @@ public sealed partial class PowerAppsYaml
     static string HtmlHeight(string html)
     {
         var parts = HtmlBlocks(html).Select(b => $"{b.Fixed} + {b.Line} * Max(1, RoundUp({(b.Chars * b.CharWidth).ToString("0", CultureInfo.InvariantCulture)} / Max(Self.Width - 20, 100), 0))");
-        return "RoundUp(1.2 * (28 + " + string.Join(" + ", parts.DefaultIfEmpty("24")) + "), 0)";   // (a fifth more: wider letters and paragraph margins than counted still showed a scroll bar, fix180)   // (with the viewer's own padding: 16 showed a scroll bar, fix178)
+        return "RoundUp(1.1 * (24 + " + string.Join(" + ", parts.DefaultIfEmpty("24")) + "), 0)";   // (fix182: a block's lines after a <br> counted a paragraph's margin each, and nested blocks twice: empty space under the intro)   // (a fifth more: wider letters and paragraph margins than counted still showed a scroll bar, fix180)   // (with the viewer's own padding: 16 showed a scroll bar, fix178)
     }
 
     /// <summary>The same height at a given width (a container's row adds its cells' heights before Studio knows widths).</summary>
     static int HtmlHeightAt(string html, int width) =>
-        (int)Math.Ceiling(1.2 * (28 + HtmlBlocks(html).Sum(b => b.Fixed + b.Line * Math.Max(1, (int)Math.Ceiling(b.Chars * b.CharWidth / Math.Max(width - 20, 100))))));
+        (int)Math.Ceiling(1.1 * (24 + HtmlBlocks(html).Sum(b => b.Fixed + b.Line * Math.Max(1, (int)Math.Ceiling(b.Chars * b.CharWidth / Math.Max(width - 20, 100))))));
 
     static List<(int Fixed, int Line, int Chars, double CharWidth)> HtmlBlocks(string html)
     {
         var list = new List<(int, int, int, double)>();
         var text = Regex.Replace(html ?? "", @"\{\{fx:[^}]*\}\}", "0000000000");   // an inserted value: about ten characters
         text = Regex.Replace(text, @"<br\s*/?>", "\n", RegexOptions.IgnoreCase);
-        var blocks = Regex.Matches(text, @"<(h[1-6]|p|div|li)\b[^>]*>([\s\S]*?)</\1>", RegexOptions.IgnoreCase);
-        var rest = Regex.Replace(text, @"<(h[1-6]|p|div|li)\b[^>]*>[\s\S]*?</\1>", "\n", RegexOptions.IgnoreCase);
-        IEnumerable<(string Tag, string Inner)> all = blocks.Select(m => (m.Groups[1].Value.ToLowerInvariant(), m.Groups[2].Value)).Append(("p", rest));
-        foreach (var (tag, inner) in all)
+        // The innermost blocks only (a <div> holding <div>s counted its text twice), each block's margin once, its lines
+        // after a <br> only their own height (fix182).
+        const string leaf = @"<(h[1-6]|p|div|li|tr|dt|dd)\b[^>]*>((?:(?!<(?:h[1-6]|p|div|li|tr|dt|dd)\b)[\s\S])*?)</\1>";   // (a table's rows a line each: fix184)
+        var found = new List<(string Tag, string Inner)>();
+        for (var guard = 0; guard < 50; guard++)
+        {
+            var ms = Regex.Matches(text, leaf, RegexOptions.IgnoreCase);
+            if (ms.Count == 0) break;
+            found.AddRange(ms.Select(m => (m.Groups[1].Value.ToLowerInvariant(), m.Groups[2].Value)));
+            text = Regex.Replace(text, leaf, "\n", RegexOptions.IgnoreCase);
+        }
+        found.Add(("p", Regex.Replace(text, @"</?(h[1-6]|p|div|li|tr|dt|dd|table|tbody|thead)\b[^>]*>", "\n", RegexOptions.IgnoreCase)));
+        foreach (var (tag, inner) in found)
+        {
+            var first = true;
             foreach (var para in inner.Split('\n'))
             {
                 var plain = NacFormReader.Plain(para);
                 if (plain.Length == 0) continue;
-                list.Add(tag switch
+                var (fix, line, cw) = tag switch
                 {
-                    "h1" => (28, 44, plain.Length, 17.0),
-                    "h2" => (24, 36, plain.Length, 14.5),
-                    "h3" => (20, 30, plain.Length, 12.0),
-                    "h4" or "h5" or "h6" => (16, 26, plain.Length, 10.0),
-                    _ => (16, 24, plain.Length, 8.6),
-                });
+                    "h1" => (28, 44, 17.0),
+                    "h2" => (24, 36, 14.5),
+                    "h3" => (20, 30, 12.0),
+                    "h4" or "h5" or "h6" => (16, 26, 10.0),
+                    _ => (14, 24, 8.6),
+                };
+                list.Add((first ? fix : 0, line, plain.Length, cw));
+                first = false;
             }
+        }
         return list;
     }
 
@@ -42232,7 +42791,7 @@ public sealed partial class PowerAppsYaml
             foreach (var f in row)
             {
                 var fn = names[f];
-                var (_, input, _, _) = Input(f, Computed(f) ?? Default(f), list: false);
+                var (_, input, _, _) = Input(f, Computed(f, Default(f)) ?? Default(f), list: false);
                 unbound++;
                 var ih = input.Props.FirstOrDefault(p => p.Item1 == "Height") is { Item2: { } hs } && int.TryParse(hs, out var hv) ? hv : 40;
                 input.Props.RemoveAll(p => p.Item1 is "Height" or "X" or "Y" or "Width");
@@ -42333,7 +42892,8 @@ public sealed partial class PowerAppsYaml
         {
             if (k.Name.StartsWith("star_", StringComparison.Ordinal))
             {
-                Set(k, "X", Get(card, "DisplayName") is { Length: >= 2 } dn && dn[0] == '"' && dn[^1] == '"' ? (30 + TextWidth(dn[1..^1].Replace("\"\"", "\""), 10.5) + 3).ToString(CultureInfo.InvariantCulture) : "30 + Len(Parent.DisplayName) * 7 + 3"); Set(k, "Y", "6"); Set(k, "Height", "22"); Set(k, "Size", NxFont);
+                // (After a checkbox's box too, and never off the card: fix184.)
+                Set(k, "X", Get(card, "DisplayName") is { Length: >= 2 } dn && dn[0] == '"' && dn[^1] == '"' ? $"Min(Parent.Width - 20, {30 + (int)Math.Ceiling(TextWidth(dn[1..^1].Replace("\"\"", "\""), 10.5) * 1.05) + 3 + (check ? 17 + 16 : 0)})" : "Min(Parent.Width - 20, 30 + Len(Parent.DisplayName) * 7 + 3)"); Set(k, "Y", "6"); Set(k, "Height", "22"); Set(k, "Size", NxFont);
                 Set(k, "FontWeight", "FontWeight.Normal"); Set(k, "Color", "RGBA(50, 50, 50, 1)");
             }
             else if (k.Name.StartsWith("err_", StringComparison.Ordinal) || k.Name.StartsWith("help_", StringComparison.Ordinal))
@@ -42447,7 +43007,7 @@ public sealed partial class PowerAppsYaml
         static string? Get(Y y, string k) => y.Props.FirstOrDefault(p => p.Item1 == k).Item2;
         static void Set(Y y, string k, string v) { var i = y.Props.FindIndex(p => p.Item1 == k); if (i >= 0) y.Props[i] = (k, v); else y.Props.Add((k, v)); }
         var w = Compact ? 64 : 76;
-        Set(input, "Width", $"Parent.Width - 60 - {2 * (w + 8)}");
+        Set(input, "Width", $"Max(110, Parent.Width - 60 - {2 * (w + 8)})");   // (never narrower than a date: fix184)
         var y0 = Get(input, "Y") ?? "40"; var h = Get(input, "Height") ?? "40";
         Y Drop(string name, int count, string part, string x) => new(name, DropDown, Props: new()
         {
@@ -42689,10 +43249,12 @@ public sealed partial class PowerAppsYaml
             return $"{clear}; If(!IsBlank(varItem) && StartsWith(Trim({col}), \"[\"), ForAll(Sequence(CountRows(Table(ParseJSON({col})))) As i, With({{v: Index(Table(ParseJSON({col})), i.Value).Value}}, {string.Join("; ", fill)})), " +
                    $"!IsBlank(varItem) && Find(\"<RepeaterData\", {col}) > 0, {fromXml}, Collect({Col(rep)}, {Record(rep)}); {string.Join("; ", inner.Select(i => $"Collect({Col(i)}, {Record(i)})"))})";
         }
-        var fields = Fields(rep).Select(f => $"{Ident(f)}: {FromJson(f, $"ThisRecord.Value.{Ident(f)}")}");
-        var xfields = Fields(rep).Select(f => $"{Ident(f)}: {FromXml(f, "xr.Value")}");
+        var fields = new[] { "RowId: GUID()" }.Concat(Fields(rep).Select(f => $"{Ident(f)}: {FromJson(f, $"ThisRecord.Value.{Ident(f)}")}"));
+        var xfields = new[] { "RowId: GUID()" }.Concat(Fields(rep).Select(f => $"{Ident(f)}: {FromXml(f, "xr.Value")}"));
+        // A new item starts with Nintex's fewest rows (fix184: always one).
+        var start = rep.MinRows > 1 ? $"ForAll(Sequence({rep.MinRows}), {Record(rep)})" : $"Table({Record(rep)})";
         return $"ClearCollect({Col(rep)}, If(!IsBlank(varItem) && StartsWith(Trim({col}), \"[\"), ForAll(Table(ParseJSON({col})), {{{string.Join(", ", fields)}}}), " +
-               $"!IsBlank(varItem) && Find(\"<RepeaterData\", {col}) > 0, ForAll({ItemsOf(col)} As xr, {{{string.Join(", ", xfields)}}}), Table({Record(rep)})))";
+               $"!IsBlank(varItem) && Find(\"<RepeaterData\", {col}) > 0, ForAll({ItemsOf(col)} As xr, {{{string.Join(", ", xfields)}}}), {start}))";
     }
 
     /// <summary>Nintex's repeating section XML: one row (an Item element; inner sections' XML is escaped text inside it, so it doesn't end the row).</summary>
@@ -42921,6 +43483,9 @@ public sealed partial class PowerAppsYaml
         foreach (var c in row)
             if (Cell(c) is { } y) { Dress(c, y); cells.Add(y); }
         if (cells.Count == 0) return null;
+        // A row not filling Nintex's 12 columns keeps its cells at their widths (fix184: a lone half-width field took the row).
+        var rest = 12 - row.Sum(c => Math.Clamp(c.Span, 1, 12));
+        if (rest > 0 && row.Count > 0) cells.Add(new Y($"pad_{Unique(new NxControl { Name = "Pad" })}", Label, Props: new() { ("Text", "\"\""), ("FillPortions", rest.ToString(CultureInfo.InvariantCulture)), ("Height", "10") }) { Height = 10 });
         return new Y($"row_{Unique(new NxControl { Name = "Row" })}", Container, Variant: "AutoLayout", Props: new()
         {
             ("LayoutDirection", "LayoutDirection.Horizontal"), ("LayoutGap", "16"), ("PaddingLeft", "20"), ("PaddingRight", "20"),
@@ -42936,6 +43501,18 @@ public sealed partial class PowerAppsYaml
         {
             case NxControlKind.Space:
                 return new Y($"sp_{n}", Label, Props: new() { ("Text", "\"\""), ("FillPortions", c.Span.ToString(CultureInfo.InvariantCulture)), ("Height", "20") }) { Height = 20 };
+            case NxControlKind.Label when c.IsButton:
+            {
+                // A button (fix184: a static text): what Nintex's opened, and the rules waiting for its click.
+                var clicks = Clicked();
+                var click = clicks.Contains(c.Id) ? ClickVar(c.Id) : clicks.Contains(c.Name) ? ClickVar(c.Name) : null;
+                var onSelect = string.Join("; ", new[] { click is not null ? $"Set({click}, true)" : null, c.LinkUrl is { } lu ? $"Launch({Str(lu)})" : null }.Where(x => x is not null));
+                var text = NacFormReader.Plain(c.Html ?? c.Title);
+                var bp = new List<(string, string)> { ("Text", Str(text)), ("OnSelect", onSelect.Length > 0 ? onSelect : "false"), ("FillPortions", "0"), ("Width", $"{Math.Max(120, TextWidth(text, 13) + 56)}"), ("Height", "40") };
+                bp.AddRange(Outlined());
+                if (Visible(c) is { } bv) bp.Add(("Visible", bv));
+                return new Y($"btn_{n}", Button, Props: bp) { Height = 40 };
+            }
             case NxControlKind.Label:
             case NxControlKind.Image:
             {
@@ -42946,10 +43523,18 @@ public sealed partial class PowerAppsYaml
             case NxControlKind.Section:
             {
                 var inner = c.Rows.Select(RowOf).Where(y => y is not null).Select(y => y!).ToList();
-                var head = new Y($"hdr_{n}", Label, Props: new() { ("Text", Str(c.Title)), ("Height", "36"), ("Size", "16"), ("FontWeight", "FontWeight.Semibold") }) { Height = 36 };
-                inner.Insert(0, head);
+                // Collapsible as Nintex's (fix184: always open in a start form): the heading opens and shuts it.
+                var fold = c.Collapsible && !c.NoHeader;
+                if (fold)
+                {
+                    foreach (var y in inner) y.Props.Add(("Visible", $"!Coalesce(varShut_{n}, false)"));
+                    if (c.Collapsed) collapsedGroups.Add(n);
+                }
+                var head = new Y($"hdr_{n}", Label, Props: new() { ("Text", fold ? $"If(Coalesce(varShut_{n}, false), \"▸ \", \"▾ \") & {Str(c.Title)}" : Str(c.Title)), ("Height", "36"), ("Size", "16"), ("FontWeight", "FontWeight.Semibold") }) { Height = 36 };
+                if (fold) head.Props.Add(("OnSelect", $"Set(varShut_{n}, !Coalesce(varShut_{n}, false))"));
+                if (!c.NoHeader) inner.Insert(0, head);
                 var h = inner.Sum(y => y.Height) + 8 * inner.Count + 20;
-                var props = new List<(string, string)> { ("LayoutDirection", "LayoutDirection.Vertical"), ("LayoutGap", "8"), ("FillPortions", "1"), ("Height", Stack(inner, 8, 20)), ("BorderThickness", "1"), ("BorderColor", "RGBA(200, 200, 200, 1)") };
+                var props = new List<(string, string)> { ("LayoutDirection", "LayoutDirection.Vertical"), ("LayoutGap", "8"), ("FillPortions", Math.Clamp(c.Span, 1, 12).ToString(CultureInfo.InvariantCulture)), ("Height", Stack(inner, 8, 20)), ("BorderThickness", "1"), ("BorderColor", "RGBA(200, 200, 200, 1)") };
                 if (Visible(c) is { } v) props.Add(("Visible", v));
                 return new Y($"sec_{n}", Container, Variant: "AutoLayout", Props: props, Children: inner) { Height = h };
             }
@@ -42979,7 +43564,7 @@ public sealed partial class PowerAppsYaml
                 }) { Height = 80 };
             }
         }
-        var (_, input, _, height) = Input(c, Computed(c) ?? Default(c), list: false);
+        var (_, input, _, height) = Input(c, Computed(c, Default(c)) ?? Default(c), list: false);
         input.Props.Add(("DisplayMode", ReadOnly(c) is { } ro ? $"If({ro}, DisplayMode.Disabled, DisplayMode.Edit)" : c.ReadOnly ? "DisplayMode.Disabled" : "DisplayMode.Edit"));
         var req = Required(c);
         var children = new List<Y>
@@ -43036,6 +43621,20 @@ public sealed partial class PowerAppsYaml
     }
 
     /// <summary>A repeating section's calculated values (in its rows and sections inside it), each worked out per row.</summary>
+    /// <summary>The labels in a repeating section's rows (fix184).</summary>
+    List<NxControl> RowLabels(NxControl rep)
+    {
+        var list = new List<NxControl>();
+        void Walk(IEnumerable<List<NxControl>> rows)
+        {
+            foreach (var c in rows.SelectMany(r => r))
+                if (c.Kind == NxControlKind.Section) Walk(c.Rows);
+                else if (c.Kind == NxControlKind.Label && !c.IsButton && (c.Html ?? c.Title).Length > 0 && names.ContainsKey(c)) list.Add(c);
+        }
+        Walk(rep.Rows);
+        return list;
+    }
+
     List<NxControl> RowCalcs(NxControl rep)
     {
         var list = new List<NxControl>();
@@ -43063,7 +43662,9 @@ public sealed partial class PowerAppsYaml
     /// <summary>An empty row: each field with its default (typed, so the collection's columns are).</summary>
     string Record(NxControl rep)
     {
-        var keys = rowOf.ContainsKey(rep) ? new[] { "Outer: 1", "Row: 1" } : Inner(rep).Count > 0 ? new[] { "Row: 1" } : Array.Empty<string>();
+        // (A section with no sections inside: each row its own RowId, so Patch and Remove find that row and not an equal one
+        // before it, fix184: typing in a second, still empty row changed the first.)
+        var keys = rowOf.ContainsKey(rep) ? new[] { "Outer: 1", "Row: 1" } : Inner(rep).Count > 0 ? new[] { "Row: 1" } : new[] { "RowId: GUID()" };
         var fields = Fields(rep).Select(f => $"{Ident(f)}: {RowDefault(f)}").ToList();
         return "{" + string.Join(", ", keys.Concat(fields).DefaultIfEmpty("Row: 1")) + "}";
     }
@@ -43092,7 +43693,7 @@ public sealed partial class PowerAppsYaml
     string RowsValue(NxControl rep)
     {
         var inner = Inner(rep);
-        if (inner.Count == 0) return $"JSON({Col(rep)}, JSONFormat.IgnoreBinaryData)";
+        if (inner.Count == 0) return $"JSON(DropColumns({Col(rep)}, RowId), JSONFormat.IgnoreBinaryData)";   // (saved as Nintex's rows: without the app's RowId)
         string Pick(NxControl section, string v) => string.Join(", ", Fields(section).Select(f => $"{Ident(f)}: {v}.{Ident(f)}"));
         var parts = new List<string>();
         if (Fields(rep).Count > 0) parts.Add(Pick(rep, "o"));
@@ -43110,9 +43711,13 @@ public sealed partial class PowerAppsYaml
         NxControlKind.Number or NxControlKind.Currency => f.Default is { } d && double.TryParse(d, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) ? x.ToString(CultureInfo.InvariantCulture) : "0",
         NxControlKind.YesNo => f.Default is { } b && (b.Equals("true", StringComparison.OrdinalIgnoreCase) || b == "1") ? "true" : "false",
         // A blank of the column's type: Blank() alone has none, so a row's date column can't take a date (Patch: "The type of this argument … does not match").
+        // (Nintex's own default date, today or now: fix184, a row's default date was dropped.)
+        NxControlKind.Date or NxControlKind.DateTime when f.Default?.Trim().ToLowerInvariant() is "today" => "Today()",
+        NxControlKind.DateTime when f.Default?.Trim().ToLowerInvariant() is "now" => "Now()",
+        NxControlKind.Date or NxControlKind.DateTime when f.Default is { } dd && DateTime.TryParse(dd, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt) => $"Date({dt.Year}, {dt.Month}, {dt.Day})",
         NxControlKind.Date => "If(false, Today())",
         NxControlKind.DateTime => "If(false, Now())",
-        _ => f.Default is { Length: > 0 } t ? Str(t) : "\"\"",
+        _ => f.Default is { Length: > 0 } t && !t.StartsWith("fx:", StringComparison.Ordinal) ? Str(t) : "\"\"",
     };
 
     Y Repeating(NxControl c)
@@ -43142,7 +43747,7 @@ public sealed partial class PowerAppsYaml
         // Every row a box as Nintex shows it, also a section on one line, with its row's calculated values in their places and,
         // in a list's form, the sections inside it as boxes too (fix172). A start form's section with sections inside keeps
         // them in each row (below).
-        if ((inCard || Inner(c).Count == 0) && CardLayout(c, fields.Concat(RowCalcs(c)).ToList(), always: true) is { } lines) return CardParts(c, lines, inCard);
+        if ((inCard || Inner(c).Count == 0) && CardLayout(c, fields.Concat(RowCalcs(c)).Concat(RowLabels(c)).ToList(), always: true) is { } lines) return CardParts(c, lines, inCard);
         var rowHeight = Math.Max(48, fields.Select(f => RowInputHeight(f)).DefaultIfEmpty(40).Max() + 12);
         var heads = fields.Select(f => (Y)new($"h_{names[f]}", Label, Props: new() { ("Text", Str(f.Title) + (f.Required ? " & \" *\"" : "")), ("FillPortions", "1"), ("Height", "26"), ("Size", "11"), ("FontWeight", "FontWeight.Semibold") })).ToList();
         heads.Add(new($"hbin_{n}", Label, Props: new() { ("Text", "\"\""), ("Width", "40"), ("Height", "26") }));
@@ -43261,7 +43866,7 @@ public sealed partial class PowerAppsYaml
             ("HoverFill", "RGBA(240, 240, 240, 1)"), ("HoverColor", "RGBA(50, 50, 50, 1)"), ("PressedFill", "RGBA(225, 225, 225, 1)"), ("PressedColor", "RGBA(50, 50, 50, 1)"),
             ("AlignInContainer", "AlignInContainer.Start"),
         });
-        if (inCard) add.Props.Add(("DisplayMode", "Parent.DisplayMode"));
+        if (inCard) add.Props.Add(("DisplayMode", ListForm ? (ReadOnly(c) is { } aro ? $"If(Or(frmMain.Mode = FormMode.View, {aro}), DisplayMode.Disabled, DisplayMode.Edit)" : "If(frmMain.Mode = FormMode.View, DisplayMode.Disabled, DisplayMode.Edit)") : "Parent.DisplayMode"));
         if (c.MaxRows > 0) add.Props.Add(("Visible", $"CountRows({Col(c)}) < {c.MaxRows}"));   // (Nintex's most rows: fix181)
         return add;
     }
@@ -43306,7 +43911,7 @@ public sealed partial class PowerAppsYaml
         var col = items ?? Col(c);
         var inner = items is null && inCard ? Inner(c) : new List<NxControl>();
         var cur = $"Coalesce(varRow_{n}, First({Col(c)}).Row)";
-        int LineHeight(List<(NxControl F, int Span)> l) => 24 + l.Max(x => x.F.Kind == NxControlKind.Calculated ? 40 : RowInputHeight(x.F));
+        int LineHeight(List<(NxControl F, int Span)> l) => 24 + l.Max(x => x.F.Kind == NxControlKind.Calculated ? 40 : x.F.Kind == NxControlKind.Label ? HtmlHeightAt(x.F.Html ?? x.F.Title, 1100 * x.Span / 12) - 24 : RowInputHeight(x.F));
         const int pad = 12, gap = 10, top = 32;
         var boxHeight = pad + top + gap + lines.Sum(LineHeight) + gap * (lines.Count - 1) + pad;
         var templateSize = boxHeight + 12;
@@ -43314,7 +43919,7 @@ public sealed partial class PowerAppsYaml
         if (inner.Count > 0) removeRow = $"If(varRow_{n} = ThisItem.Row, Set(varRow_{n}, Blank())); " + removeRow;
         var bin = new Y($"bin_{n}", Icon, Props: new() { ("Icon", "Icon.Trash"), ("OnSelect", removeRow), ("Width", "32"), ("Height", "32"), ("Tooltip", "\"Remove this row\""), ("Color", "RGBA(90, 90, 90, 1)") });
         if (c.MinRows > 0) bin.Props.Add(("Visible", $"CountRows({col}) > {c.MinRows}"));
-        if (inCard) bin.Props.Add(("DisplayMode", "Parent.DisplayMode"));
+        if (inCard) bin.Props.Add(("DisplayMode", ListForm ? (ReadOnly(c) is { } bro ? $"If(Or(frmMain.Mode = FormMode.View, {bro}), DisplayMode.Disabled, DisplayMode.Edit)" : "If(frmMain.Mode = FormMode.View, DisplayMode.Disabled, DisplayMode.Edit)") : "Parent.DisplayMode"));
         var topBar = new List<Y>();
         if (inner.Count > 0)
             topBar.Add(new Y($"pick_{n}", Icon, Props: new() { ("Icon", $"If(ThisItem.Row = {cur}, Icon.ChevronDown, Icon.ChevronRight)"), ("OnSelect", $"Set(varRow_{n}, ThisItem.Row)"), ("Width", "32"), ("Height", "32"),
@@ -43332,6 +43937,17 @@ public sealed partial class PowerAppsYaml
             foreach (var (f, span) in lines[i])
             {
                 Y input;
+                if (f.Kind == NxControlKind.Label)
+                {
+                    // A label in the row: its text, values it inserts from the row's fields (fix184: dropped without a word).
+                    input = new Y($"g_{names[f]}", Html, Props: new() { ("HtmlText", HtmlFx(f)), ("Height", (HtmlHeightAt(f.Html ?? f.Title, 1100 * span / 12)).ToString(CultureInfo.InvariantCulture)) });
+                    if (Shown(f) is { } lv) input.Props.Add(("Visible", lv));
+                    cells.Add(new Y($"rc_{names[f]}", Container, Variant: "AutoLayout", Props: new()
+                    {
+                        ("LayoutDirection", "LayoutDirection.Vertical"), ("FillPortions", span.ToString(CultureInfo.InvariantCulture)), ("Height", h.ToString(CultureInfo.InvariantCulture)),
+                    }, Children: new() { input }));
+                    continue;
+                }
                 if (f.Kind == NxControlKind.Calculated)
                 {
                     // A row's calculated value (Line total = Qty * Unit price): worked out from the row's fields, not typed.
@@ -43345,8 +43961,10 @@ public sealed partial class PowerAppsYaml
                     input = RowInput(c, f);
                     input.Props.RemoveAll(p => p.Key == "FillPortions");
                 }
-                var title = new Y($"rl_{names[f]}", Label, Props: new() { ("Text", Str(f.Title) + (f.Required ? " & \" *\"" : "")), ("Height", "22"), ("FontWeight", "FontWeight.Semibold") });
-                if (Visible(f) is { } v) title.Props.Add(("Visible", v));
+                // (* while it's required, a rule's too; shown with its groups in the row: fix184.)
+                var rq = Required(f);
+                var title = new Y($"rl_{names[f]}", Label, Props: new() { ("Text", Str(f.Title) + (rq is null ? "" : rq == "true" ? " & \" *\"" : $" & If({rq}, \" *\", \"\")")), ("Height", "22"), ("FontWeight", "FontWeight.Semibold") });
+                if (Shown(f) is { } v) title.Props.Add(("Visible", v));
                 cells.Add(new Y($"rc_{names[f]}", Container, Variant: "AutoLayout", Props: new()
                 {
                     ("LayoutDirection", "LayoutDirection.Vertical"), ("LayoutGap", "2"), ("FillPortions", span.ToString(CultureInfo.InvariantCulture)), ("Height", h.ToString(CultureInfo.InvariantCulture)),
@@ -43464,7 +44082,7 @@ public sealed partial class PowerAppsYaml
                 break;
         }
         // A "set value" rule on the row's field (e.g. Balance After = Current Balance + Adjustment): it shows the row's own value.
-        if (f.Kind is NxControlKind.Number or NxControlKind.Currency or NxControlKind.Text or NxControlKind.Email or NxControlKind.Url && Computed(f) is { } cf)
+        if (f.Kind is NxControlKind.Number or NxControlKind.Currency or NxControlKind.Text or NxControlKind.Email or NxControlKind.Url && Computed(f, $"ThisItem.{field}") is { } cf)
         {
             y.Props.RemoveAll(p => p.Key == "Default");
             y.Props.Add(("Default", cf));
@@ -43472,8 +44090,12 @@ public sealed partial class PowerAppsYaml
         y.Props.Add(("FillPortions", "1"));
         y.Props.Add(("AccessibleLabel", Str(f.Title)));   // a screen reader names the row's field by its column
         y.Props.Add(("Height", RowInputHeight(f).ToString(CultureInfo.InvariantCulture)));
-        if (Visible(f) is { } v) y.Props.Add(("Visible", v));
-        if (ReadOnly(f) is { } ro) y.Props.Add(("DisplayMode", ro == "true" ? "DisplayMode.Disabled" : $"If({ro}, DisplayMode.Disabled, DisplayMode.Edit)"));
+        if (Shown(f) is { } v) y.Props.Add(("Visible", v));
+        // Read-only when the form only shows the item, or the section is read-only (fix184: rows could be typed in View).
+        var viewing = ListForm ? "frmMain.Mode = FormMode.View" : null;
+        var roAll = rowOf.TryGetValue(f, out var frep) && ReadOnly(frep) is { } rro ? (ReadOnly(f) is { } fro ? $"Or({rro}, {fro})" : rro) : ReadOnly(f);
+        var off = roAll is null ? viewing : viewing is null ? roAll : $"Or({viewing}, {roAll})";
+        if (off is not null) y.Props.Add(("DisplayMode", off == "true" ? "DisplayMode.Disabled" : $"If({off}, DisplayMode.Disabled, DisplayMode.Edit)"));
         return y;
     }
 
@@ -43485,6 +44107,7 @@ public sealed partial class PowerAppsYaml
     (string Variant, Y Input, string Update, int Height) Input(NxControl c, string dflt, bool list)
     {
         var r = InputCore(c, dflt, list);
+        Finish(c, r.Input, list);
         if (!c.FillIn || !ListForm || rowOf.ContainsKey(c) || c.Kind is not (NxControlKind.Choice or NxControlKind.MultiChoice)) return r;
         // Nintex's fill-in choice ("Other" and a box to type it): the typed text is the value when it's filled in (fix181).
         var n = names[c];
@@ -43515,6 +44138,83 @@ public sealed partial class PowerAppsYaml
 
     readonly Dictionary<string, (string Default, string Hint)> fillIns = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// What every input gets as Nintex has it (fix182): its grey text before anything is typed or picked; a choice drop-down
+    /// that only opens unless Nintex's took typing (Core Drug? looked like a text box: the combo box searched as people
+    /// typed); no dotted outline round a box when it's clicked; a rich text column's HTML shown as its text in a plain box.
+    /// </summary>
+    void Finish(NxControl c, Y input, bool list)
+    {
+        static string? Get(Y y, string k) => y.Props.FirstOrDefault(p => p.Item1 == k).Item2;
+        static void Set(Y y, string k, string v) { var i = y.Props.FindIndex(p => p.Item1 == k); if (i >= 0) y.Props[i] = (k, v); else y.Props.Add((k, v)); }
+        if (c.Placeholder is { Length: > 0 } ph)
+        {
+            if (input.Control == TextInput) Set(input, "HintText", Str(ph));
+            else if (input.Control is ComboBox or DatePicker) Set(input, "InputTextPlaceholder", Str(ph));
+        }
+        if (input.Control == ComboBox && c.Kind is NxControlKind.Choice or NxControlKind.MultiChoice && !c.Terms && Get(input, "IsSearchable") is null)
+            Set(input, "IsSearchable", c.Searchable ? "true" : "false");
+        if (input.Control == CheckBox) { Set(input, "CheckboxSize", Compact ? "17" : "20"); Set(input, "PaddingLeft", "0"); }
+        if (input.Control == TextInput && c.MaxLength is > 0 and var mlen && Get(input, "MaxLength") is null && c.Kind is NxControlKind.MultiLine or NxControlKind.Text or NxControlKind.Email or NxControlKind.Url)
+            Set(input, "MaxLength", mlen.ToString(CultureInfo.InvariantCulture));   // (a multiple-lines box's too: fix184)   // (Nintex's box size, fix183)
+        if (input.Control is ComboBox or DropDown or DatePicker or Radio or TextInput or Toggle or CheckBox)
+            Set(input, "FocusedBorderThickness", input.Control == TextInput ? "1" : "0");
+        if (list && c.Kind == NxControlKind.MultiLine && input.Control == TextInput && c.ColumnType is null && c.Column is not null && Get(input, "Default") is { } d)
+            Set(input, "Default", $"If(StartsWith(Trim({d}), \"<\"), PlainText({d}), {d})");   // (no With: inside it Parent.Default wasn't recognized, fix183)
+    }
+
+    /// <summary>A Choice - Multiple drop-down's box and its checkboxes opening under it, the rest of the card moving down (fix182).</summary>
+    void DropDowns(Y card)
+    {
+        if (card.Control != Card) return;
+        var input = card.Children.FirstOrDefault(k => k.Name.StartsWith("inp_", StringComparison.Ordinal) && k.Control == Container);
+        if (input is null) return;
+        var n = input.Name[4..];
+        var c = names.FirstOrDefault(x => x.Value == n).Key;
+        if (c is not { DropBoxes: true }) return;
+        static string? Get(Y y, string k) => y.Props.FirstOrDefault(p => p.Item1 == k).Item2;
+        static void Set(Y y, string k, string v) { var i = y.Props.FindIndex(p => p.Item1 == k); if (i >= 0) y.Props[i] = (k, v); else y.Props.Add((k, v)); }
+        if (!int.TryParse(Get(input, "Y"), out var y0) || !int.TryParse(Get(input, "Height"), out var fh) || !int.TryParse(Get(card, "Height"), out var ch)) return;
+        var open = $"Coalesce(varOpen_{n}, false)";
+        var bh = Compact ? 32 : 40;
+        var shown = $"Concat({Ticked(c)}, Value, \", \")";
+        var head = new Y($"drop_{n}", Button, Props: new()
+        {
+            ("Text", $"If(IsBlank({shown}), {Str(c.Placeholder ?? "")}, {shown})"), ("OnSelect", $"Set(varOpen_{n}, !{open})"),
+            ("X", "30"), ("Y", y0.ToString(CultureInfo.InvariantCulture)), ("Width", "Parent.Width - 60"), ("Height", bh.ToString(CultureInfo.InvariantCulture)),
+            ("Align", "Align.Left"), ("PaddingLeft", "10"), ("PaddingRight", "36"), ("Size", Compact ? NxFont : "13"), ("FontWeight", "FontWeight.Normal"),
+            ("Fill", "RGBA(255, 255, 255, 1)"), ("Color", $"If(IsBlank({shown}), RGBA(118, 118, 118, 1), RGBA(50, 50, 50, 1))"), ("BorderColor", "RGBA(138, 136, 134, 1)"), ("BorderThickness", "1"),
+            ("HoverFill", "RGBA(255, 255, 255, 1)"), ("HoverColor", "RGBA(50, 50, 50, 1)"), ("HoverBorderColor", "RGBA(50, 50, 50, 1)"), ("PressedFill", "RGBA(243, 242, 241, 1)"), ("PressedColor", "RGBA(50, 50, 50, 1)"),
+            ("FocusedBorderThickness", "0"), ("RadiusTopLeft", "0"), ("RadiusTopRight", "0"), ("RadiusBottomLeft", "0"), ("RadiusBottomRight", "0"),
+            ("DisplayMode", "If(Parent.DisplayMode = DisplayMode.View, DisplayMode.Disabled, DisplayMode.Edit)"), ("DisabledFill", "RGBA(255, 255, 255, 1)"), ("DisabledColor", "RGBA(50, 50, 50, 1)"), ("DisabledBorderColor", "RGBA(200, 200, 200, 1)"),
+        });
+        var chev = new Y($"dropchev_{n}", Icon, Props: new()
+        {
+            ("Icon", $"If({open}, Icon.ChevronUp, Icon.ChevronDown)"), ("OnSelect", $"Set(varOpen_{n}, !{open})"), ("X", $"Parent.Width - 30 - 34"), ("Y", (y0 + (bh - 20) / 2).ToString(CultureInfo.InvariantCulture)),
+            ("Width", "24"), ("Height", "20"), ("Color", "RGBA(50, 50, 50, 1)"), ("DisplayMode", "Parent.DisplayMode"),
+        });
+        var at = card.Children.IndexOf(input);
+        card.Children.Insert(at, chev);
+        card.Children.Insert(at, head);
+        // The checkboxes in a box of their own under it, shown while it's open.
+        Set(input, "Y", (y0 + bh).ToString(CultureInfo.InvariantCulture));
+        Set(input, "Height", (fh + 12).ToString(CultureInfo.InvariantCulture));
+        Set(input, "Visible", open);
+        Set(input, "BorderThickness", "1"); Set(input, "BorderColor", "RGBA(138, 136, 134, 1)"); Set(input, "Fill", "RGBA(255, 255, 255, 1)");
+        Set(input, "PaddingLeft", "10"); Set(input, "PaddingTop", "6");
+        // What was under the checkboxes (the error, help, a fill-in box) just under the box when shut, under the list when open.
+        var below = card.Children.Where(k => k != input && k != head && k != chev && int.TryParse(Get(k, "Y"), out var ky0) && ky0 > y0).ToList();
+        var top = below.Count > 0 ? below.Min(k => int.Parse(Get(k, "Y")!, CultureInfo.InvariantCulture)) : y0 + fh;
+        var shut = y0 + bh + 2 - top;
+        var opened = shut + fh + 14;
+        foreach (var k in below)
+        {
+            var ky = int.Parse(Get(k, "Y")!, CultureInfo.InvariantCulture);
+            Set(k, "Y", $"If({open}, {ky + opened}, {ky + shut})");
+        }
+        Set(card, "Height", $"If({open}, {ch + opened}, {ch + shut})");
+    }
+
     /// <summary>A fill-in choice's box under its choices, the error and help moved down to make room (fix181).</summary>
     void FillIns(Y card)
     {
@@ -43532,8 +44232,7 @@ public sealed partial class PowerAppsYaml
             ("Default", fillIns[n].Default), ("HintText", Str(fillIns[n].Hint)), ("X", "30"), ("Y", top.ToString(CultureInfo.InvariantCulture)), ("Width", "Parent.Width - 60"),
             ("Height", bh.ToString(CultureInfo.InvariantCulture)), ("Size", Compact ? NxFont : "13"), ("DisplayMode", "Parent.DisplayMode"),
         }));
-        foreach (var k in card.Children.Where(k => k.Name.StartsWith("err_", StringComparison.Ordinal) || k.Name.StartsWith("help_", StringComparison.Ordinal)))
-            if (int.TryParse(Get(k, "Y"), out var ky) && ky >= top - 8) Set(k, "Y", (ky + bh + 6).ToString(CultureInfo.InvariantCulture));
+        // (The error and help are already under it: Input made the card taller for the box, fix184: moved twice, off the card.)
     }
 
     (string Variant, Y Input, string Update, int Height) InputCore(NxControl c, string dflt, bool list)
@@ -43545,8 +44244,8 @@ public sealed partial class PowerAppsYaml
         // choices, saving the text (fix178: the column's Choices() isn't valid on text: "Choices has some invalid arguments").
         if (list && c.TextColumn && c.Kind == NxControlKind.Choice)
             return c.Buttons
-                ? ("ClassicTextualEdit", new($"inp_{n}", Radio, Props: new() { ("Items", ChoiceItems(c)), ("Default", dflt), ("Layout", c.Inline ? "Layout.Horizontal" : "Layout.Vertical"), ("Height", c.Inline ? "40" : RadioHeight(c.Choices.Count).ToString(CultureInfo.InvariantCulture)) }),
-                    $"inp_{n}.Selected.Value", c.Inline ? 110 : 80 + RadioHeight(c.Choices.Count))
+                ? ("ClassicTextualEdit", new($"inp_{n}", Radio, Props: new() { ("Items", ChoiceItems(c)), ("Default", dflt), ("Layout", c.Inline ? "Layout.Horizontal" : "Layout.Vertical"), ("Height", c.Inline ? "46" : RadioHeight(c.Choices.Count).ToString(CultureInfo.InvariantCulture)) }),
+                    $"inp_{n}.Selected.Value", c.Inline ? 118 : 80 + RadioHeight(c.Choices.Count))
                 : ("ClassicTextualEdit", new($"inp_{n}", DropDown, Props: new() { ("Items", ChoiceItems(c)), ("Default", dflt), ("AllowEmptySelection", "true"), ("Height", "40") }), $"inp_{n}.Selected.Value", 110);
         if (list && c.TextColumn && c.Kind == NxControlKind.MultiChoice && !Boxes(c))
             return ("ClassicTextualEdit", new($"inp_{n}", ComboBox, Props: new() { ("Items", ChoiceItems(c)), ("SelectMultiple", "true"), ("Height", "40"),
@@ -43586,10 +44285,10 @@ public sealed partial class PowerAppsYaml
         if (c.Kind == NxControlKind.Choice && !c.Multi && Pick("Choice", "auto") is var how && how != "auto")
         {
             if (how == "radio")
-                return ("ClassicComboBoxEdit", new($"inp_{n}", Radio, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? $"ThisItem.{col}.Value" : dflt), ("Layout", "Layout.Vertical"), ("Height", RadioHeight(c.Choices.Count).ToString(CultureInfo.InvariantCulture)) }),
+                return ("ClassicComboBoxEdit", new($"inp_{n}", Radio, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? (forcedMulti.Contains(c) ? $"First(ThisItem.{col}).Value" : "Parent.Default.Value") : dflt), ("Layout", "Layout.Vertical"), ("Height", RadioHeight(c.Choices.Count).ToString(CultureInfo.InvariantCulture)) }),
                         $"inp_{n}.Selected", 80 + RadioHeight(c.Choices.Count));
             if (how == "dropdown")
-                return ("ClassicComboBoxEdit", new($"inp_{n}", DropDown, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? $"ThisItem.{col}.Value" : dflt), ("AllowEmptySelection", "true"), ("Height", "40") }), $"inp_{n}.Selected", 110);
+                return ("ClassicComboBoxEdit", new($"inp_{n}", DropDown, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? (forcedMulti.Contains(c) ? $"First(ThisItem.{col}).Value" : "Parent.Default.Value") : dflt), ("AllowEmptySelection", "true"), ("Height", "40") }), $"inp_{n}.Selected", 110);
             combo = how == "combobox";
         }
         if (Boxes(c))
@@ -43605,7 +44304,7 @@ public sealed partial class PowerAppsYaml
             var galH = (int)Math.Ceiling(count / (double)cols) * ts + 4;
             var on = MultiColumn(c) ? $"o.Value in ThisItem.{col}.Value" : $"o.Value in Split(Text({dflt}), \";\").Value";
             // Nintex's default ticks on a new item (fix177).
-            if (MultiColumn(c) && c.Default is { Length: > 0 } md && !md.Contains('{') && !md.Contains('['))
+            if (MultiColumn(c) && c.Default is { Length: > 0 } md && !md.StartsWith("fx:", StringComparison.Ordinal) && !md.Contains('{') && !md.Contains('['))
                 on = $"o.Value in If(frmMain.Mode = FormMode.New && IsEmpty(ThisItem.{col}), Split({Str(string.Join(";", md.Split(new[] { ';', ',', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(x => x.Split('|')[0].Trim())))}, \";\").Value, ThisItem.{col}.Value)";
             if (c.Choices.Count > 0)
             {
@@ -43614,7 +44313,7 @@ public sealed partial class PowerAppsYaml
                 // out, cut wrapped text off, and outlined the whole row when one was ticked).
                 var boxH = Compact ? 28 : 34;
                 var gap = Compact ? 14 : 18;
-                var widths = c.Choices.Select(x => TextWidth(x, Compact ? 10.5 : 13) + (Compact ? 44 : 52)).ToList();   // the box, its gap and the text
+                var widths = c.Choices.Select(x => TextWidth(x, Compact ? 10.5 : 13) + (Compact ? 40 : 48)).ToList();   // the box, its gap and the text
                 var avail = 1300 / 12 * c.Span - 60;
                 var lines = 1;
                 if (c.Inline)
@@ -43625,13 +44324,14 @@ public sealed partial class PowerAppsYaml
                 else lines = c.Choices.Count;
                 var lineGap = Compact ? 6 : 8;
                 var flowH = lines * boxH + (lines - 1) * (c.Inline ? gap : lineGap) + 6;
-                var picked = MultiColumn(c) ? $"ThisItem.{col}.Value" : $"Split(Text({dflt}), \";\").Value";
-                if (MultiColumn(c) && c.Default is { Length: > 0 } md0 && !md0.Contains('{') && !md0.Contains('['))
+                // (The checkboxes are in a container: the card is its parent, fix184: "Parent.Default" named the container.)
+                var picked = MultiColumn(c) ? $"ThisItem.{col}.Value" : $"Split(Text({Regex.Replace(dflt, @"\bParent\.Default\b", "Parent.Parent.Default")}), \";\").Value";
+                if (MultiColumn(c) && c.Default is { Length: > 0 } md0 && !md0.StartsWith("fx:", StringComparison.Ordinal) && !md0.Contains('{') && !md0.Contains('['))
                     picked = $"If(frmMain.Mode = FormMode.New && IsEmpty(ThisItem.{col}), Split({Str(string.Join(";", md0.Split(new[] { ';', ',', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(x => x.Split('|')[0].Trim())))}, \";\").Value, ThisItem.{col}.Value)";
                 var boxes = c.Choices.Select((x, i) => new Y($"chk_{n}_{i + 1}", CheckBox, Props: new()
                 {
                     ("Text", Str(x)), ("Default", $"{Str(x)} in {picked}"), ("Width", c.Inline ? widths[i].ToString(CultureInfo.InvariantCulture) : "Parent.Width"), ("FillPortions", "0"),
-                    ("Height", boxH.ToString(CultureInfo.InvariantCulture)), ("Size", Compact ? NxFont : "13"), ("CheckboxSize", Compact ? "18" : "22"), ("PaddingLeft", "0"),
+                    ("Height", boxH.ToString(CultureInfo.InvariantCulture)), ("Size", Compact ? NxFont : "13"), ("CheckboxSize", Compact ? "17" : "20"), ("PaddingLeft", "0"),   // (fix184: 15 looked too small, 18 too big)
                     // No outline round the box and its text when ticked (Nintex draws none; fix179).
                     ("FocusedBorderThickness", "0"), ("BorderThickness", "0"),
                     ("DisplayMode", "Parent.DisplayMode"),
@@ -43700,10 +44400,10 @@ public sealed partial class PowerAppsYaml
                 return ("ClassicToggleEdit", new($"inp_{n}", Toggle, Props: new() { ("Default", dflt), ("Height", "40") }), $"inp_{n}.Value", 110);
             case NxControlKind.Choice when c.Buttons && !combo && c.Inline:
                 // Nintex's option buttons side by side (fix176).
-                return ("ClassicComboBoxEdit", new($"inp_{n}", Radio, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? $"ThisItem.{col}.Value" : dflt), ("Layout", "Layout.Horizontal"), ("Height", "40") }),
-                        $"inp_{n}.Selected", 110);
+                return ("ClassicComboBoxEdit", new($"inp_{n}", Radio, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? (forcedMulti.Contains(c) ? $"First(ThisItem.{col}).Value" : "Parent.Default.Value") : dflt), ("Layout", "Layout.Horizontal"), ("Height", "46"), ("RadioSize", "20") }),
+                        $"inp_{n}.Selected", 118);   // (fix182: 32 high in a narrow card cut Yes / No in half under a scroll bar)
             case NxControlKind.Choice when c.Buttons && !combo:
-                return ("ClassicComboBoxEdit", new($"inp_{n}", Radio, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? $"ThisItem.{col}.Value" : dflt), ("Layout", "Layout.Vertical"), ("Height", RadioHeight(c.Choices.Count).ToString(CultureInfo.InvariantCulture)) }),
+                return ("ClassicComboBoxEdit", new($"inp_{n}", Radio, Props: new() { ("Items", Choices()), ("Default", list && c.Column is not null ? (forcedMulti.Contains(c) ? $"First(ThisItem.{col}).Value" : "Parent.Default.Value") : dflt), ("Layout", "Layout.Vertical"), ("Height", RadioHeight(c.Choices.Count).ToString(CultureInfo.InvariantCulture)) }),
                         $"inp_{n}.Selected", 80 + RadioHeight(c.Choices.Count));
             case NxControlKind.Lookup when list && TextBacked(c) && c.Column is not null && c.LookupList is { } tl:
             {
@@ -43712,7 +44412,7 @@ public sealed partial class PowerAppsYaml
                 var lcol = Quote(c.LookupColumn ?? "Title");
                 var props = new List<(string, string)>
                 {
-                    ("Items", $"Distinct(Filter({Quote(tl)}, StartsWith({lcol}, Self.SearchText)), {lcol})"), ("SelectMultiple", c.Multi ? "true" : "false"), ("IsSearchable", "true"),
+                    ("Items", $"ForAll(Distinct(Filter({Quote(tl)}, StartsWith({lcol}, Self.SearchText)), {lcol}) As v, {{Value: Text(v.Value)}})"), ("SelectMultiple", c.Multi ? "true" : "false"), ("IsSearchable", "true"),   // (as text: a number or calculated column had "no column of text type" to search, fix183; fix184: the comment had swallowed SelectMultiple)
                     ("SearchFields", "[\"Value\"]"), ("Height", "40"),
                     ("DefaultSelectedItems", $"ForAll(Filter(Split(Coalesce(ThisItem.{col}, \"\"), \";\"), !IsBlank(Value)) As v, {{Value: v.Value}})"),
                 };
@@ -43725,7 +44425,7 @@ public sealed partial class PowerAppsYaml
                 // A lookup searches its list as people type (Filter and StartsWith go to SharePoint, so a list of any size works;
                 // Distinct alone would see only its first 500 items).
                 var items = c.Kind == NxControlKind.Lookup && !list
-                    ? (c.LookupList is { } ll ? $"Distinct(Filter({Quote(ll)}, StartsWith({Quote(c.LookupColumn ?? "Title")}, Self.SearchText)), {Quote(c.LookupColumn ?? "Title")})" : "[]")
+                    ? (c.LookupList is { } ll ? $"ForAll(Distinct(Filter({Quote(ll)}, StartsWith({Quote(c.LookupColumn ?? "Title")}, Self.SearchText)), {Quote(c.LookupColumn ?? "Title")}) As v, {{Value: Text(v.Value)}})" : "[]")
                     : Choices();
                 var props = new List<(string, string)> { ("Items", items), ("SelectMultiple", c.Multi ? "true" : "false"), ("Height", "40") };
                 if (c.Kind == NxControlKind.Lookup && !list && c.LookupList is not null) { props.Add(("IsSearchable", "true")); props.Add(("SearchFields", "[\"Value\"]")); }
@@ -43760,7 +44460,7 @@ public sealed partial class PowerAppsYaml
             case NxControlKind.Location:
                 // The device's position (Power Apps' Location signal), as Nintex's geolocation control filled it: "latitude, longitude".
                 Note(c, "Geolocation: filled with the device's position (Location.Latitude, Location.Longitude) when the app is allowed to use it; people can type it too.");
-                return ("ClassicTextualEdit", new($"inp_{n}", TextInput, Props: new() { ("Default", list && c.Column is not null ? dflt : "If(IsBlank(Location.Latitude), \"\", Text(Location.Latitude) & \", \" & Text(Location.Longitude))"), ("HintText", "\"latitude, longitude\""), ("Height", "40") }), $"inp_{n}.Text", 110);
+                return ("ClassicTextualEdit", new($"inp_{n}", TextInput, Props: new() { ("Default", list && c.Column is not null ? $"If(IsBlank({dflt}) && !IsBlank(Location.Latitude), Text(Location.Latitude) & \", \" & Text(Location.Longitude), {dflt})" : "If(IsBlank(Location.Latitude), \"\", Text(Location.Latitude) & \", \" & Text(Location.Longitude))"), ("HintText", "\"latitude, longitude\""), ("Height", "40") }), $"inp_{n}.Text", 110);   // (bound: the device's position while empty, fix184)
             case NxControlKind.Attachments:
                 // Outside a form, the Attachments control adds files (it can't open saved ones): Submit sends them to the flow.
                 return ("ClassicAttachmentsEdit", new($"inp_{n}", Attach, Props: new() { ("Items", "[]"), ("MaxAttachments", "10"), ("Height", "150"), ("AddAttachmentText", "\"Attach file\""), ("NoAttachmentsText", "\"There is nothing attached.\""), ("MaxAttachmentsText", "\"No more files can be attached.\""), ("AccessibleLabel", Str(c.Title is { Length: > 0 } at ? at : "Attachments")) }), $"inp_{n}.Attachments", 220);
@@ -43774,22 +44474,45 @@ public sealed partial class PowerAppsYaml
     }
 
     /// <summary>A list form's new item: the field's default value from Nintex (a number field's 0, a text's words), or null.</summary>
-    static string? NewDefault(NxControl c, bool dataverse = false) => c.Default is not { Length: > 0 } d ? null : c.Kind switch
+    string? NewDefault(NxControl c, bool dataverse = false)
     {
-        // "currentuser": the person making the record (Quickbase's user field default Current user).
-        NxControlKind.Person when d.Equals("currentuser", StringComparison.OrdinalIgnoreCase) => dataverse
-            ? "LookUp(Users, 'Primary Email' = User().Email)"
-            : "{'@odata.type': \"#Microsoft.Azure.Connectors.SharePoint.SPListExpandedUser\", Claims: \"i:0#.f|membership|\" & Lower(User().Email), DisplayName: User().FullName, Email: User().Email, Department: \"\", JobTitle: \"\", Picture: \"\"}",
-        NxControlKind.Number or NxControlKind.Currency => double.TryParse(d, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) ? x.ToString(CultureInfo.InvariantCulture) : null,
-        // A choice's default (Nintex shows it in the box on a new item: "Blank", "E (Exclude)"; fix177: the box was empty).
-        NxControlKind.Choice when c.TextColumn && !d.Contains('{') && !d.Contains('[') => Str(d.Split('|')[0].Trim()),
-        NxControlKind.Choice when !dataverse && !c.Multi && c.ColumnType is null or "Choice" && !d.Contains('{') && !d.Contains('[') => $"{{Value: {Str(d.Split('|')[0].Trim())}}}",
-        NxControlKind.Text or NxControlKind.MultiLine or NxControlKind.Email or NxControlKind.Url when !d.Contains('{') && !d.Contains('[') => Str(d),
-        // "today" / "now": a date set when the record is made (Access =Date(), =Now()).
-        NxControlKind.Date or NxControlKind.DateTime when d.Equals("today", StringComparison.OrdinalIgnoreCase) => "Today()",
-        NxControlKind.Date or NxControlKind.DateTime when d.Equals("now", StringComparison.OrdinalIgnoreCase) => "Now()",
-        _ => null,
-    };
+        if (c.Default is not { Length: > 0 } d) return null;
+        string Claims(string email, string name) => $"{{'@odata.type': \"#Microsoft.Azure.Connectors.SharePoint.SPListExpandedUser\", Claims: \"i:0#.f|membership|\" & Lower({email}), DisplayName: {name}, Email: {email}, Department: \"\", JobTitle: \"\", Picture: \"\"}}";
+        // A formula default (the current user's email, a number, a variable, concat(…)): translated (fix184).
+        if (d.StartsWith("fx:", StringComparison.Ordinal))
+        {
+            if (Translate(d[3..], self: c) is not { } t) { Untranslated(c, d[3..], ""); return null; }
+            t = Typed(c, t);
+            return c.Kind switch
+            {
+                NxControlKind.Choice when !c.TextColumn && !dataverse && c.ColumnType is null or "Choice" => $"{{Value: Text({t})}}",
+                NxControlKind.Person when !dataverse => Claims($"Text({t})", $"Text({t})"),
+                NxControlKind.Number or NxControlKind.Currency => $"Value({t})",
+                NxControlKind.Text or NxControlKind.MultiLine or NxControlKind.Email or NxControlKind.Url => $"Text({t})",
+                NxControlKind.Date or NxControlKind.DateTime or NxControlKind.YesNo => t,
+                _ => null,
+            };
+        }
+        return c.Kind switch
+        {
+            // "currentuser": the person making the record (Quickbase's user field default Current user).
+            NxControlKind.Person when d.Equals("currentuser", StringComparison.OrdinalIgnoreCase) => dataverse ? "LookUp(Users, 'Primary Email' = User().Email)" : Claims("User().Email", "User().FullName"),
+            NxControlKind.Text or NxControlKind.Email or NxControlKind.MultiLine when d.Equals("currentuser", StringComparison.OrdinalIgnoreCase) => c.Kind == NxControlKind.Email ? "User().Email" : "User().FullName",
+            NxControlKind.Number or NxControlKind.Currency => double.TryParse(d, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) ? x.ToString(CultureInfo.InvariantCulture) : null,
+            // A choice's default (Nintex shows it in the box on a new item: "Blank", "E (Exclude)"; fix177: the box was empty).
+            NxControlKind.Choice when c.TextColumn && !d.Contains('{') && !d.Contains('[') => Str(d.Split('|')[0].Trim()),
+            NxControlKind.Choice when !dataverse && !c.Multi && c.ColumnType is null or "Choice" && !d.Contains('{') && !d.Contains('[') => $"{{Value: {Str(d.Split(';')[0].Split('|')[0].Trim())}}}",
+            NxControlKind.Text or NxControlKind.MultiLine or NxControlKind.Email or NxControlKind.Url when !d.Contains('{') && !d.Contains('[') => Str(d),
+            // "today" / "now": a date set when the record is made (Access =Date(), =Now()).
+            NxControlKind.Date or NxControlKind.DateTime when d.Equals("today", StringComparison.OrdinalIgnoreCase) => "Today()",
+            NxControlKind.Date or NxControlKind.DateTime when d.Equals("now", StringComparison.OrdinalIgnoreCase) => c.Kind == NxControlKind.DateTime ? "Now()" : "Today()",
+            // A fixed date, a yes/no (fix184: both dropped).
+            NxControlKind.Date or NxControlKind.DateTime when DateTime.TryParse(d, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt) => c.Kind == NxControlKind.DateTime && dt.TimeOfDay.Ticks > 0 ? $"DateTime({dt.Year}, {dt.Month}, {dt.Day}, {dt.Hour}, {dt.Minute}, 0)" : $"Date({dt.Year}, {dt.Month}, {dt.Day})",
+            NxControlKind.YesNo when d.Trim().ToLowerInvariant() is "true" or "yes" or "1" => "true",
+            NxControlKind.YesNo when d.Trim().ToLowerInvariant() is "false" or "no" or "0" => "false",
+            _ => null,
+        };
+    }
 
     /// <summary>A label's HtmlText: its text, with the values Nintex inserts in it ({{fx:formula}}) worked out in the app.</summary>
     string HtmlFx(NxControl c)
@@ -43839,7 +44562,7 @@ public sealed partial class PowerAppsYaml
                 NxControlKind.Person => Claims($"Text({v})"),
                 NxControlKind.Text or NxControlKind.Email or NxControlKind.Url or NxControlKind.MultiLine or NxControlKind.RichText or NxControlKind.Location => $"Text({v})",
                 NxControlKind.Number or NxControlKind.Currency => $"Value({v})",
-                NxControlKind.Date or NxControlKind.DateTime or NxControlKind.YesNo => v,
+                NxControlKind.Date or NxControlKind.DateTime or NxControlKind.YesNo => Typed(c, v),
                 _ => null,
             };
         }
@@ -43852,7 +44575,8 @@ public sealed partial class PowerAppsYaml
             _ => several ? item : $"{item}.Value",
         });
         var parts = new List<string>();
-        var otherwise = item;
+        // Else the item's value, or Nintex's default on a new item (fix184: a default was dropped when a rule set the field).
+        var otherwise = !several && NewDefault(c, form.Dataverse is not null) is { } nd0 ? $"If(Parent.Mode = FormMode.New && IsBlank({item}), {nd0}, {item})" : item;
         for (var i = c.ValueSets.Count - 1; i >= 0; i--)
         {
             var (when, value) = c.ValueSets[i];
@@ -43869,23 +44593,77 @@ public sealed partial class PowerAppsYaml
     static bool IsTrue(string? when) => when is null || Regex.IsMatch(when.Trim(), @"^\(?\s*true\s*\)?$", RegexOptions.IgnoreCase);
 
     /// <summary>A field a "set value" rule fills: its formula in Power Fx (null: no such rule, or a note says it couldn't be translated).</summary>
-    string? Computed(NxControl c)
+    string? Computed(NxControl c, string? fallback = null)
     {
-        if (c.ValueFormula is not { } f) return null;
-        if (Translate(f, self: c) is { } t) return t;
-        if (!c.Notes.Any(n => n.Contains("sets its value"))) Note(c, $"The rule “{c.ValueRule}” sets its value ({f}): that formula couldn't be translated; set its Default in Studio.");
-        return null;
+        if (c.ValueSets.Count == 0) return null;
+        // Each rule's value while its condition holds (a later rule wins), else the control's own default (fix184: a value
+        // rule on a control kept in no column, in a start form or in a row applied always, whatever its condition).
+        var parts = new List<string>();
+        var otherwise = fallback ?? "Blank()";
+        for (var i = c.ValueSets.Count - 1; i >= 0; i--)
+        {
+            var (when, value) = c.ValueSets[i];
+            var cond = IsTrue(when) ? "true" : Translate(when, self: c);
+            var v = Translate(value, self: c) is { } tv ? Typed(c, tv) : null;
+            if (cond is null || v is null)
+            {
+                if (!c.Notes.Any(n => n.Contains("sets its value"))) Note(c, $"The rule “{c.ValueRule}” sets its value ({value}): that formula couldn't be translated; set its Default in Studio.");
+                return null;
+            }
+            if (cond == "true") { otherwise = v; break; }
+            parts.Add(cond); parts.Add(v);
+        }
+        return parts.Count == 0 ? otherwise : $"If({string.Join(", ", parts)}, {otherwise})";
     }
 
-    string Default(NxControl c) => c.Kind switch
+    /// <summary>A value as the control's kind takes it: a date's text as a date, "true" as true, a number's text as a number (fix184).</summary>
+    static string Typed(NxControl c, string v)
     {
-        NxControlKind.YesNo => c.Default is { } d && (d.Equals("true", StringComparison.OrdinalIgnoreCase) || d == "1") ? "true" : "false",
-        NxControlKind.Date or NxControlKind.DateTime => c.Default is { } d2 && DateTime.TryParse(d2, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt) ? $"Date({dt.Year}, {dt.Month}, {dt.Day})" : "Blank()",
-        NxControlKind.Number or NxControlKind.Currency => c.Default is { } d3 && double.TryParse(d3, NumberStyles.Float, CultureInfo.InvariantCulture, out _) ? Str(d3) : "\"\"",
-        _ => c.Default is { Length: > 0 } d4 ? Str(d4) : "\"\"",
-    };
+        var lit = v.Length >= 2 && v[0] == '"' && v[^1] == '"';
+        return c.Kind switch
+        {
+            NxControlKind.Date when lit => $"DateValue({v})",
+            NxControlKind.DateTime when lit => $"DateTimeValue({v})",
+            NxControlKind.YesNo when lit && v[1..^1].Trim().ToLowerInvariant() is "true" or "yes" or "1" => "true",
+            NxControlKind.YesNo when lit && v[1..^1].Trim().ToLowerInvariant() is "false" or "no" or "0" or "" => "false",
+            NxControlKind.YesNo when lit => $"Boolean({v})",
+            _ => v,
+        };
+    }
+
+
+    string Default(NxControl c)
+    {
+        // A formula Nintex gives as the default, today, now and the current user too (fix184: "currentuser" was its text,
+        // dateNow() Blank()).
+        if (c.Default is { } fx && fx.StartsWith("fx:", StringComparison.Ordinal))
+            return Translate(fx[3..], self: c) is { } t ? Typed(c, t) : Untranslated(c, fx[3..], c.Kind switch { NxControlKind.YesNo => "false", NxControlKind.Date or NxControlKind.DateTime => "Blank()", _ => "\"\"" });
+        var d0 = c.Default?.Trim().ToLowerInvariant();
+        if (c.Kind is NxControlKind.Date or NxControlKind.DateTime && d0 is "today" or "now") return d0 == "now" && c.Kind == NxControlKind.DateTime ? "Now()" : "Today()";
+        if (d0 == "currentuser") return c.Kind == NxControlKind.Email ? "User().Email" : c.Kind == NxControlKind.Person ? "User().Email" : "User().FullName";
+        return c.Kind switch
+        {
+            NxControlKind.YesNo => c.Default is { } d && (d.Equals("true", StringComparison.OrdinalIgnoreCase) || d == "1" || d.Equals("yes", StringComparison.OrdinalIgnoreCase)) ? "true" : "false",
+            NxControlKind.Date or NxControlKind.DateTime => c.Default is { } d2 && DateTime.TryParse(d2, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt) ? (c.Kind == NxControlKind.DateTime && dt.TimeOfDay.Ticks > 0 ? $"DateTime({dt.Year}, {dt.Month}, {dt.Day}, {dt.Hour}, {dt.Minute}, 0)" : $"Date({dt.Year}, {dt.Month}, {dt.Day})") : "Blank()",
+            NxControlKind.Number or NxControlKind.Currency => c.Default is { } d3 && double.TryParse(d3, NumberStyles.Float, CultureInfo.InvariantCulture, out _) ? Str(d3) : "\"\"",
+            _ => c.Default is { Length: > 0 } d4 ? Str(d4) : "\"\"",
+        };
+    }
+
+    string Untranslated(NxControl c, string formula, string instead)
+    {
+        Note(c, $"Its default ({formula}) couldn't be translated to Power Fx: set its Default in Studio.");
+        return instead;
+    }
 
     /// <summary>A control's value in a formula (rules, the flow's inputs). A repeating section's field: the row's value (ThisItem).</summary>
+    readonly HashSet<NxControl> expanding = new();
+    string CalcValue(NxControl c, string formula, string n)
+    {
+        try { return Translate(formula, self: c) is { } t ? "(" + t + ")" : $"{n}.Text"; }
+        finally { expanding.Remove(c); }
+    }
+
     string ValueOf(NxControl c)
     {
         if (rowOf.ContainsKey(c)) return $"ThisItem.{Ident(c)}";
@@ -43903,12 +44681,16 @@ public sealed partial class PowerAppsYaml
             NxControlKind.Choice or NxControlKind.MultiChoice when Dv(c) => $"Concat({n}.SelectedItems, Text(Value), \";\")",
             NxControlKind.Lookup when Dv(c) && !c.Multi => $"{n}.Selected.{Quote(c.LookupColumn ?? form.Dataverse!.PrimaryName)}",
             NxControlKind.Person when Dv(c) && !c.Multi => $"{n}.Selected.internalemailaddress",
+            NxControlKind.Choice or NxControlKind.MultiChoice when c.Terms && ListForm => c.Multi ? $"Concat({n}.SelectedItems, Label, \";\")" : $"{n}.Selected.Label",   // (taxonomy terms have Label, fix184)
             NxControlKind.MultiChoice when Boxes(c) => $"Concat({Ticked(c)}, Value, \";\")",
             NxControlKind.Choice when c.Buttons => $"{n}.Selected.Value",
             NxControlKind.Choice or NxControlKind.Lookup when !c.Multi => $"{n}.Selected.Value",
             NxControlKind.Choice or NxControlKind.MultiChoice or NxControlKind.Lookup => $"Concat({n}.SelectedItems, Value, \";\")",
             NxControlKind.Person when !c.Multi => ListForm && !TextBacked(c) ? $"{n}.Selected.Email" : $"{n}.Selected.Mail",
             NxControlKind.Person => ListForm && !TextBacked(c) ? $"Concat({n}.SelectedItems, Email, \";\")" : $"Concat({n}.SelectedItems, Mail, \";\")",
+            // A calculated value in another formula: its own formula, so a number stays a number (fix184: "{Subtotal} + 10"
+            // joined text, "12010"); itself in its own formula: its text.
+            NxControlKind.Calculated when c.Formula is { } cf && expanding.Add(c) => CalcValue(c, cf, n),
             NxControlKind.Calculated => $"{n}.Text",
             NxControlKind.Repeating => RowsValue(c),
             NxControlKind.Signature => $"{n}.Image",
@@ -43928,26 +44710,82 @@ public sealed partial class PowerAppsYaml
         if (c.VisibleWhen is null) return null;
         var t = Translate(c.VisibleWhen, self: c);
         // Shown, as the note says (a field hidden until its rule shows it stayed hidden for good, fix175).
-        if (t is null) { Note(c, "Its show/hide rule couldn't be translated to Power Fx: it's always shown. Set its Visible in Studio."); return null; }
+        if (t is null) { Note(c, $"Its show/hide rule couldn't be translated to Power Fx: it's always shown. Set its Visible in Studio. (Nintex's rule: {Why(c.VisibleWhen)})"); return null; }
+        // Shown by a button's click (Add Member → Member Info 2): also shown when the item opened already has something in
+        // it (fix184: an item with a second member opened with that section hidden until Add Member was clicked).
+        if (ListForm && c.VisibleWhen.Contains("__clicked_", StringComparison.Ordinal))
+        {
+            var filled = c.All().Where(x => x.Column is { } && !rowOf.ContainsKey(x) && x.Kind is not (NxControlKind.Label or NxControlKind.Space or NxControlKind.Image or NxControlKind.Section))
+                .Select(x => MultiColumn(x) || x.Kind == NxControlKind.Attachments ? $"!IsEmpty(varItem.{Quote(x.Column!)})" : $"!IsBlank(varItem.{Quote(x.Column!)})").Distinct().Take(40).ToList();
+            if (filled.Count > 0) t = $"({t}) || (!IsBlank(varItem) && ({string.Join(" || ", filled)}))";
+        }
         // Hidden until a rule shows it (Nintex's "visible" off, a rule "show when …"): the rule decides. (It stayed hidden
         // whatever the rule said, fix173: a contractor's end date, a quantity under its ticked checkbox never appeared.)
         return t;
     }
 
+    /// <summary>The groups (not repeating sections) a control is in, innermost first.</summary>
+    List<NxControl> Groups(NxControl c)
+    {
+        if (groupOf is null)
+        {
+            groupOf = new();
+            void Walk(NxControl parent) { foreach (var k in parent.Rows.SelectMany(r => r)) { groupOf[k] = parent; Walk(k); } }
+            foreach (var top in form.Pages.SelectMany(p => p.Rows).SelectMany(r => r)) Walk(top);
+        }
+        var list = new List<NxControl>();
+        for (var x = c; groupOf.TryGetValue(x, out var g) && g.Kind == NxControlKind.Section; x = g) list.Add(g);
+        return list;
+    }
+    Dictionary<NxControl, NxControl>? groupOf;
+
+    /// <summary>When a control shows (its rule and its groups'), null: always (fix184: hidden fields' checks stopped Submit).</summary>
+    string? Shown(NxControl c)
+    {
+        var parts = new[] { c }.Concat(Groups(c)).Where(x => x.VisibleWhen is not null || !x.Visible).Select(Visible).Where(v => v is not null).Distinct().ToList();
+        if (parts.Contains("false")) return "false";
+        return parts.Count == 0 ? null : parts.Count == 1 ? parts[0] : "And(" + string.Join(", ", parts) + ")";
+    }
+
+    static string? AndOr(string? a, string? b, string op) => a is null ? b : b is null ? a : a == b ? a : op == "||" ? $"Or({a}, {b})" : $"And({a}, {b})";
+
     string? ReadOnly(NxControl c)
+    {
+        // A group's read-only rule or setting reaches its fields (fix184: it reached none).
+        string? fromGroups = null;
+        foreach (var g in Groups(c)) fromGroups = AndOr(fromGroups, g.ReadOnlyWhen is null ? (g.ReadOnly ? "true" : null) : Translate(g.ReadOnlyWhen, self: g), "||");
+        if (fromGroups == "true") return "true";
+        var own = OwnReadOnly(c);
+        return own == "true" ? "true" : AndOr(own, fromGroups, "||");
+    }
+
+    string? OwnReadOnly(NxControl c)
     {
         if (c.ReadOnlyWhen is null) return c.ReadOnly ? "true" : null;
         var t = Translate(c.ReadOnlyWhen, self: c);
         if (t is null) { Note(c, "Its read-only rule couldn't be translated to Power Fx. Set its DisplayMode in Studio."); return c.ReadOnly ? "true" : null; }
-        return c.ReadOnly ? "true" : t;
+        return t;   // (its own setting is in the rule, fix184: a rule turning read-only off was ignored)
     }
 
     string? Required(NxControl c)
     {
+        // A group's required rule reaches its fields; a field that isn't shown isn't required (fix184: a hidden field's
+        // Required stopped the form saving with its message on a card nobody could see).
+        string? fromGroups = null;
+        foreach (var g in Groups(c)) fromGroups = AndOr(fromGroups, g.RequiredWhen is null ? (g.Required && g.Kind != NxControlKind.Section ? "true" : null) : Translate(g.RequiredWhen, self: g), "||");
+        var req = OwnRequired(c);
+        req = req == "true" || fromGroups == "true" ? "true" : AndOr(req, fromGroups, "||");
+        if (req is null || rowOf.ContainsKey(c)) return req;
+        var shown = Shown(c);
+        return shown is null ? req : shown == "false" ? null : req == "true" ? shown : $"And({shown}, {req})";
+    }
+
+    string? OwnRequired(NxControl c)
+    {
         if (c.RequiredWhen is null) return c.Required ? "true" : null;
         var t = Translate(c.RequiredWhen, self: c);
         if (t is null) { Note(c, "Its required rule couldn't be translated to Power Fx."); return c.Required ? "true" : null; }
-        return c.Required ? "true" : t;
+        return t;   // (its own setting is in the rule, fix184)
     }
 
     /// <summary>
@@ -43966,7 +44804,8 @@ public sealed partial class PowerAppsYaml
         // only while the section is shown (its show/hide rule; a hidden section can't be filled in).
         foreach (var rep in Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))))
         {
-            var required = Fields(rep).Where(f => f.Required).ToList();
+            // (Required by a rule in the row too: fix184, only fields required by themselves were checked.)
+            var required = Fields(rep).Where(f => f.Required || f.RequiredWhen is not null).ToList();
             if (required.Count == 0) continue;
             var touched = Fields(rep).Where(f => f.Kind != NxControlKind.YesNo).Select(f => (Field: f, When: f.Kind switch
             {
@@ -43979,35 +44818,41 @@ public sealed partial class PowerAppsYaml
             {
                 // The row's other fields: one of them filled in makes it a row someone used.
                 var others = touched.Where(t => !ReferenceEquals(t.Field, f)).Select(t => $"({t.When})").ToList();
-                var cond = others.Count == 0 ? $"!IsEmpty(Filter({Col(rep)}, IsBlank({Ident(f)})))"
+                var rule = Required(f) is { } rq && rq != "true" ? $"({rq.Replace("ThisItem.", "")}) && " : "";
+                if (Required(f) is null) continue;
+                var cond = others.Count == 0 || rule.Length > 0 ? $"!IsEmpty(Filter({Col(rep)}, {rule}IsBlank({Ident(f)})))"
                     : $"!IsEmpty(Filter({Col(rep)}, IsBlank({Ident(f)}) && ({string.Join(" || ", others)})))";
                 empty.Add((shown is null ? cond : $"And({shown}, {cond})", $"{f.Title} ({rep.Title}, every row)"));
             }
         }
+        // A repeating section's fewest rows (fix184: not checked).
+        foreach (var rep in Repeats().Where(r => r.MinRows > 1))
+            list.Add((Shown(rep) is { } rs ? $"And({rs}, CountRows({Col(rep)}) < {rep.MinRows})" : $"CountRows({Col(rep)}) < {rep.MinRows}", $"{rep.Title}: add at least {rep.MinRows} rows"));
         // Only the fields left empty are named (all of them made a message too long to read).
         if (empty.Count == 1) list.Add((empty[0].Cond, "Fill in the required field: " + empty[0].Title));
         else if (empty.Count > 1)
             list.Add((string.Join(" || ", empty.Select(x => x.Cond)),
                 "=\"Fill in the required fields: \" & Concat(Filter(Table(" + string.Join(", ", empty.Select(x => $"{{Missing: {x.Cond}, Name: {Str(x.Title)}}}")) + "), Missing), Name, \", \")"));
         // An email address or a web address as Nintex checked it.
+        string When(NxControl c, string check) => Shown(c) is { } sh ? (sh == "false" ? "false" : $"And({sh}, {check})") : check;   // (only while it shows, fix184)
         foreach (var c in Answers().Where(c => c.Kind is NxControlKind.Email or NxControlKind.Url))
             list.Add(c.Kind == NxControlKind.Email
-                ? ($"!IsBlank({ValueOf(c)}) && !IsMatch({ValueOf(c)}, Match.Email)", $"{c.Title}: enter an email address")
-                : ($"!IsBlank({ValueOf(c)}) && !IsMatch({ValueOf(c)}, \"https?://.+\", MatchOptions.IgnoreCase)", $"{c.Title}: enter a web address (https://…)"));
+                ? (When(c, $"!IsBlank({ValueOf(c)}) && !IsMatch({ValueOf(c)}, Match.Email)"), $"{c.Title}: enter an email address")
+                : (When(c, $"!IsBlank({ValueOf(c)}) && !IsMatch({ValueOf(c)}, \"https?://.+\", MatchOptions.IgnoreCase)"), $"{c.Title}: enter a web address (https://…)"));
         // A number's least and greatest values, a checkbox list's fewest and most picks, as Nintex checked them (fix181).
         foreach (var c in Answers().Where(c => c.Min is not null || c.Max is not null))
         {
             var v = ValueOf(c);
             string N(double d) => d.ToString(CultureInfo.InvariantCulture);
-            if (c.Min is { } mn && c.Max is { } mx) list.Add(($"!IsBlank({v}) && ({v} < {N(mn)} || {v} > {N(mx)})", $"{c.Title}: enter a number from {N(mn)} to {N(mx)}"));
-            else if (c.Min is { } mn2) list.Add(($"!IsBlank({v}) && {v} < {N(mn2)}", $"{c.Title}: enter {N(mn2)} or more"));
-            else if (c.Max is { } mx2) list.Add(($"!IsBlank({v}) && {v} > {N(mx2)}", $"{c.Title}: enter {N(mx2)} or less"));
+            if (c.Min is { } mn && c.Max is { } mx) list.Add((When(c, $"!IsBlank({v}) && ({v} < {N(mn)} || {v} > {N(mx)})"), $"{c.Title}: enter a number from {N(mn)} to {N(mx)}"));
+            else if (c.Min is { } mn2) list.Add((When(c, $"!IsBlank({v}) && {v} < {N(mn2)}"), $"{c.Title}: enter {N(mn2)} or more"));
+            else if (c.Max is { } mx2) list.Add((When(c, $"!IsBlank({v}) && {v} > {N(mx2)}"), $"{c.Title}: enter {N(mx2)} or less"));
         }
         foreach (var c in Answers().Where(c => c.Kind == NxControlKind.MultiChoice && (c.MinPicks is > 0 || c.MaxPicks is > 0)))
         {
             var count = Boxes(c) ? $"CountRows({Ticked(c)})" : $"CountRows(inp_{names[c]}.SelectedItems)";
-            if (c.MinPicks is > 0 and var lo) list.Add(($"{count} < {lo}", $"{c.Title}: choose at least {lo}"));
-            if (c.MaxPicks is > 0 and var hi) list.Add(($"{count} > {hi}", $"{c.Title}: choose at most {hi}"));
+            if (c.MinPicks is > 0 and var lo) list.Add((When(c, $"{count} < {lo}"), $"{c.Title}: choose at least {lo}"));
+            if (c.MaxPicks is > 0 and var hi) list.Add((When(c, $"{count} > {hi}"), $"{c.Title}: choose at most {hi}"));
         }
         foreach (var c in form.Controls().Where(c => c.Invalid.Count > 0))
             foreach (var (when, message) in c.Invalid)
@@ -44016,7 +44861,7 @@ public sealed partial class PowerAppsYaml
                     ? Translate(when, self: c) is { } inRow ? $"!IsEmpty(Filter({Col(rep)}, {inRow.Replace("ThisItem.", "")}))" : null
                     : Translate(when, self: c);
                 if (t is null) { Note(c, $"Its validation rule (“{message}”) couldn't be translated to Power Fx: add it to Submit's check by hand."); continue; }
-                list.Add((t, message.Length > 0 ? message : $"{c.Title} isn't valid"));
+                list.Add((rowOf.ContainsKey(c) ? t : When(c, t), message.Length > 0 ? message : $"{c.Title} isn't valid"));
             }
         return list;
     }
@@ -44073,7 +44918,7 @@ public sealed partial class PowerAppsYaml
     string ResetAll()
     {
         var parts = Answers().Where(c => c.Kind is not (NxControlKind.Calculated or NxControlKind.Repeating)).Select(c => $"Reset(inp_{names[c]})").ToList();
-        parts.AddRange(Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))).Select(r => $"ClearCollect({Col(r)}, {Record(r)})"));
+        parts.AddRange(Repeats().SelectMany(r => new[] { r }.Concat(Inner(r))).Select(r => $"ClearCollect({Col(r)}, {(r.MinRows > 1 && Inner(r).Count == 0 && !rowOf.ContainsKey(r) ? $"ForAll(Sequence({r.MinRows}), {Record(r)})" : Record(r))})"));
         if (Paged) parts.Add("Set(varPage, 1)");
         return string.Join("; ", parts.DefaultIfEmpty("Set(varSubmitted, false)"));
     }
@@ -44101,12 +44946,30 @@ public sealed partial class PowerAppsYaml
                 case NxRefKind.ItemProperty:
                 {
                     var col = x.Path.FirstOrDefault() ?? "";
-                    if (Answers().FirstOrDefault(c => c.Column?.Equals(col, StringComparison.OrdinalIgnoreCase) == true) is { } bound) return ValueOf(bound);
-                    return ListForm ? $"varItem.{Quote(col)}" : null;
+                    // SharePoint's own properties as Nintex names them: ID, Created by (Display name), Modified by (Email)… (fix183).
+                    var who = Regex.Match(col, @"^(Created|Modified)\s*by\s*(?:\((.+)\))?$", RegexOptions.IgnoreCase);
+                    if (who.Success && ListForm)
+                    {
+                        var person = who.Groups[1].Value.Equals("Created", StringComparison.OrdinalIgnoreCase) ? "Author" : "Editor";
+                        var part = who.Groups[2].Value.ToLowerInvariant() switch { var p when p.Contains("mail") => "Email", var p when p.Contains("job") => "JobTitle", var p when p.Contains("depart") => "Department", _ => "DisplayName" };
+                        return $"varItem.{person}.{part}";
+                    }
+                    var plain = Regex.Replace(col, @"\s*\((?:display name|value|text)\)$", "", RegexOptions.IgnoreCase).Trim();
+                    if (ListForm && plain.ToLowerInvariant() is "id" or "item id" or "list item id") return "varItem.ID";
+                    if (ListForm && plain.ToLowerInvariant() is "created" or "created date" or "created on") return "varItem.Created";
+                    if (ListForm && plain.ToLowerInvariant() is "modified" or "modified date" or "last modified" or "modified on") return "varItem.Modified";
+                    if (Answers().FirstOrDefault(c => c.Column?.Equals(plain, StringComparison.OrdinalIgnoreCase) == true || c.Title.Equals(plain, StringComparison.OrdinalIgnoreCase)) is { } bound) return ValueOf(bound);
+                    return ListForm ? $"varItem.{Quote(plain)}" : null;
                 }
                 default:
                 {
-                    var c = Find(x.Path);
+                    // A button's click (rule-event-click): true once clicked (fix183).
+                    if ((x.Path.LastOrDefault() ?? "").StartsWith("__clicked_", StringComparison.Ordinal)) return $"Coalesce({ClickVar(x.Path[^1][10..])}, false)";
+                    // A person's or lookup's property ([Form].[Approver].[Email]): the field's, not a control called Email (fix184).
+                    if (x.Path.Count >= 2 && Regex.Match(x.Path[^1].Trim(), @"^(email|e-mail|mail|display ?name|name|login ?name|account|title|value|id|department|job ?title)$", RegexOptions.IgnoreCase) is { Success: true } pm
+                        && Find(x.Path.Take(x.Path.Count - 1).ToList(), row, true) is { Kind: NxControlKind.Person or NxControlKind.Lookup or NxControlKind.Choice } owner && names.ContainsKey(owner) && !rowOf.ContainsKey(owner))
+                        return Property(owner, pm.Groups[1].Value.Replace(" ", "").ToLowerInvariant());
+                    var c = Find(x.Path, row, true);
                     if (c is null || !names.ContainsKey(c)) return null;
                     // A row's field: only from its own row.
                     if (rowOf.TryGetValue(c, out var its))
@@ -44140,9 +45003,55 @@ public sealed partial class PowerAppsYaml
     }
 
     /// <summary>The control a reference names (its last part; a name used in several repeating sections, the one the reference goes through).</summary>
-    NxControl? Find(IReadOnlyList<string> path)
+    /// <summary>A rule as Nintex wrote it, and the names in it the form has no control for (fix182: the note said only "couldn't be translated").</summary>
+    string Why(string nintex)
     {
-        if (path.Count == 0) return null;
+        var missing = Regex.Matches(nintex, @"\[Form\]\.\[([^\]]+)\]").Select(m => m.Groups[1].Value).Distinct()
+            .Where(nm => Find(new[] { nm }) is not { } f || !names.ContainsKey(f) || f.Kind is NxControlKind.Section or NxControlKind.Label or NxControlKind.Space or NxControlKind.Image or NxControlKind.Repeating).ToList();
+        var text = nintex.Length > 160 ? nintex[..160] + "…" : nintex;
+        return missing.Count > 0 ? $"{text}; no field on the form is called {string.Join(", ", missing.Select(m => "“" + m + "”"))}" : text;
+    }
+
+    /// <summary>A person's, lookup's or choice's property as its input has it (fix184).</summary>
+    string Property(NxControl c, string prop)
+    {
+        var n = c.Kind is NxControlKind.Person or NxControlKind.Lookup or NxControlKind.Choice && !Boxes(c) ? (Dv(c) || ListForm || c.Kind != NxControlKind.Person ? $"inp_{names[c]}" : $"inp_{names[c]}") : $"inp_{names[c]}";
+        var fromSearch = c.Kind == NxControlKind.Person && (!ListForm || TextBacked(c));   // (Office 365 users' records: Mail, DisplayName)
+        string Field() => prop switch
+        {
+            "email" or "e-mail" or "mail" => fromSearch ? "Mail" : "Email",
+            "displayname" or "name" or "title" => c.Kind == NxControlKind.Person ? "DisplayName" : "Value",
+            "loginname" or "account" => fromSearch ? "UserPrincipalName" : "Claims",
+            "department" => "Department",
+            "jobtitle" => "JobTitle",
+            "id" => c.Kind == NxControlKind.Lookup ? "Id" : "Value",
+            _ => "Value",
+        };
+        return c.Multi || c.Kind == NxControlKind.MultiChoice ? $"Concat({n}.SelectedItems, {Field()}, \";\")" : $"{n}.Selected.{Field()}";
+    }
+
+    /// <summary>The variable a button's click sets (its rules: rule-event-click), by the button's ID or name (fix183).</summary>
+    static string ClickVar(string id) => "varClicked_" + Regex.Replace(id, "[^A-Za-z0-9]", "");
+
+    /// <summary>The buttons whose clicks rules wait for (rule-event-click), by ID or name.</summary>
+    HashSet<string> Clicked() => form.Controls().SelectMany(c => new[] { c.VisibleWhen, c.ReadOnlyWhen, c.RequiredWhen }.Concat(c.ValueSets.Select(v => v.When))).Where(r => r is not null)
+        .SelectMany(r => Regex.Matches(r!, @"\[__clicked_([^\]]+)\]").Select(m => m.Groups[1].Value)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    NxControl? Find(IReadOnlyList<string> path, NxControl? scopeRow = null, bool scoped = false)
+    {
+        var found0 = FindAll(path);
+        if (found0.Count <= 1) return found0.FirstOrDefault();
+        // Several of that name: a field before a group or label of the same name, then the one in the formula's own
+        // repeating section (or outside any, for a formula outside them) (fix184: an outer rule took a row's Status).
+        var fields = found0.Where(x => x.Kind is not (NxControlKind.Section or NxControlKind.Label or NxControlKind.Space or NxControlKind.Image)).ToList();
+        if (fields.Count > 0) found0 = fields;
+        if (scoped) { var same = found0.FirstOrDefault(x => ReferenceEquals(rowOf.GetValueOrDefault(x), scopeRow)); if (same is not null) return same; }
+        return found0[0];
+    }
+
+    List<NxControl> FindAll(IReadOnlyList<string> path)
+    {
+        if (path.Count == 0) return new();
         var name = path[^1].Trim();
         var all = form.Controls().ToList();
         var found = all.Where(x => x.Id == name).ToList();
@@ -44150,9 +45059,17 @@ public sealed partial class PowerAppsYaml
         if (found.Count == 0) found = all.Where(x => x.Title.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
         if (found.Count == 0) found = all.Where(x => x.Column?.Equals(name, StringComparison.OrdinalIgnoreCase) == true).ToList();
         if (found.Count == 0) found = all.Where(x => x.Aliases.Contains(name, StringComparer.OrdinalIgnoreCase)).ToList();
-        if (found.Count <= 1 || path.Count == 1) return found.FirstOrDefault();
+        // The same name spelt another way: spaces, punctuation, SharePoint's _x0020_, a trailing ":" or "?" (fix182).
+        if (found.Count == 0)
+        {
+            static string Bare(string? v) => Regex.Replace(Regex.Replace(v ?? "", "_x([0-9A-Fa-f]{4})_", m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString()), "[^A-Za-z0-9]", "").ToLowerInvariant();
+            var b = Bare(name);
+            if (b.Length > 0) found = all.Where(x => Bare(x.Name) == b || Bare(x.Title) == b || Bare(x.Column) == b || x.Aliases.Any(a => Bare(a) == b)).ToList();
+        }
+        if (found.Count <= 1 || path.Count == 1) return found;
         var via = path[^2].Trim();
-        return found.FirstOrDefault(x => rowOf.TryGetValue(x, out var rep) && (rep.Name.Equals(via, StringComparison.OrdinalIgnoreCase) || rep.Title.Equals(via, StringComparison.OrdinalIgnoreCase))) ?? found[0];
+        var qualified = found.Where(x => rowOf.TryGetValue(x, out var rep) && (rep.Name.Equals(via, StringComparison.OrdinalIgnoreCase) || rep.Title.Equals(via, StringComparison.OrdinalIgnoreCase))).ToList();
+        return qualified.Count > 0 ? qualified : found;
     }
 
     // ======================================================================= names and text
@@ -44171,7 +45088,27 @@ public sealed partial class PowerAppsYaml
     }
 
     /// <summary>A control's name as a field of a record (the flow's answers, a repeating section's row).</summary>
-    string Ident(NxControl c) => names.TryGetValue(c, out var n) ? n : Regex.Replace(c.Name, "[^A-Za-z0-9]", "") is { Length: > 0 } s && !char.IsDigit(s[0]) ? s : "f" + Regex.Replace(c.Name, "[^A-Za-z0-9]", "");
+    string Ident(NxControl c)
+    {
+        // A repeating section's field: its own name in its row, unique only among that section's fields (fix184: a second
+        // section's Item and Qty were Item2 and Qty2, so rows Nintex saved opened empty).
+        if (rowOf.TryGetValue(c, out var rep))
+        {
+            if (!rowKeys.TryGetValue(c, out var key))
+            {
+                var used = new HashSet<string>(rowKeys.Where(k => rowOf.TryGetValue(k.Key, out var r2) && ReferenceEquals(r2, rep)).Select(k => k.Value), StringComparer.OrdinalIgnoreCase) { "Row", "Outer" };
+                var b = Regex.Replace(c.Name.Length > 0 ? c.Name : c.Title, "[^A-Za-z0-9]", "");
+                if (b.Length == 0) b = "Field";
+                if (char.IsDigit(b[0])) b = "c" + b;
+                key = b;
+                for (var i = 2; used.Contains(key); i++) key = b + i.ToString(CultureInfo.InvariantCulture);
+                rowKeys[c] = key;
+            }
+            return key;
+        }
+        return names.TryGetValue(c, out var n) ? n : Regex.Replace(c.Name, "[^A-Za-z0-9]", "") is { Length: > 0 } s && !char.IsDigit(s[0]) ? s : "f" + Regex.Replace(c.Name, "[^A-Za-z0-9]", "");
+    }
+    readonly Dictionary<NxControl, string> rowKeys = new();
 
     /// <summary>A name in a formula: 'Leave requests' (quoted when not a plain identifier).</summary>
     /// <summary>
@@ -44414,7 +45351,9 @@ public static class PowerAppsYamlCheck
         ["Image"] = (new string[0], new[] { "Image", "ImagePosition", "OnSelect", "ImageRotation", "Transparency" }),
         ["Classic/PenInput"] = (new string[0], new[] { "Mode", "OnSelect", "ShowControls", "Reset" }),
         ["HtmlViewer"] = (new string[0], new[] { "HtmlText", "AutoHeight", "OnSelect" }),
-        ["Attachments"] = (new string[0], new[] { "Items", "MaxAttachments", "MaxAttachmentSize", "OnAddFile", "OnRemoveFile", "OnSelect", "AddAttachmentText", "NoAttachmentsText", "MaxAttachmentsText", "AccessibleLabel" }),
+        ["Attachments"] = (new string[0], new[] { "Items", "MaxAttachments", "MaxAttachmentSize", "OnAddFile", "OnRemoveFile", "OnSelect", "AddAttachmentText", "NoAttachmentsText", "MaxAttachmentsText", "AccessibleLabel",
+            "AddAttachmentColor", "AddAttachmentPaddingLeft", "NoAttachmentsColor", "NoAttachmentsPaddingLeft", "ItemColor", "ItemFill", "ItemSpacing",
+            "DropTargetBackgroundColor", "DropTargetBorderColor", "DropTargetBorderStyle", "DropTargetBorderThickness", "DropTargetTextColor" }),
         ["Gallery"] = (new[] { "Vertical", "Horizontal", "VerticalFlexibleHeight" }, new[] { "Items", "TemplateSize", "TemplatePadding", "TemplateFill", "WrapCount", "ShowScrollbar", "ShowNavigation", "OnSelect", "Default", "Transition" }),
         // Form: no "Columns" (Studio sets columns in its pane; the pasted code can't, PA2108).
         ["Form"] = (new[] { "Classic" }, new[] { "DataSource", "Item", "DefaultMode", "OnSuccess", "OnFailure", "OnReset" }),
