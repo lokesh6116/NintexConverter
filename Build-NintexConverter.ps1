@@ -41620,8 +41620,8 @@ public sealed partial class PowerAppsYaml
                     foreach (var x in row)
                         foreach (var y in CardsFor(x, inner))
                         {
-                            if (c.NoHeader && y.Control == Card && !y.Props.Any(p => p.Item1 == "BorderThickness"))
-                                y.Props.AddRange(new[] { ("BorderColor", "RGBA(200, 200, 200, 1)"), ("BorderThickness", "1") });
+                            // (No border round each card of a box of fields: Nintex draws one round the box, and the cards'
+                            // own borders were lines between State, Title, Eff date and Et applies; fix179.)
                             // Its group's name in the card's name (Backpacks_Dog500ml_DataCard1): the tree view lists a form's cards
                             // flat (a form holds only cards), so the name says where each belongs (fix174).
                             if (!c.NoHeader && y.Control == Card) cardGroup.TryAdd(y.Name, gn);
@@ -41836,9 +41836,9 @@ public sealed partial class PowerAppsYaml
         {
             // Right after the title as drawn (its letters at the title's size, and the * when required), not a guess from the
             // name's length that landed on the text or far from it (fix178).
-            var cw = Compact ? "6.3" : "8.4";
+            var tw = TextWidth(c.Title, Compact ? 10.5 : 13) + 6;
             kids.Add(new Y($"tip_{n}", Icon, Props: new() { ("Icon", "Icon.Information"), ("Tooltip", Str(NacFormReader.Plain(tip))),
-                ("X", $"Min(Parent.Width - 40, 30 + Len(Parent.DisplayName) * {cw} + If(Parent.Required, 14, 4))"), ("Y", "15"), ("Width", "20"), ("Height", "20"),
+                ("X", $"Min(Parent.Width - 40, 30 + {tw} + If(Parent.Required, 14, 0))"), ("Y", "15"), ("Width", "20"), ("Height", "20"),
                 ("Color", "RGBA(50, 50, 50, 1)") }));
         }
         return kids;
@@ -42146,7 +42146,7 @@ public sealed partial class PowerAppsYaml
         {
             if (k.Name.StartsWith("star_", StringComparison.Ordinal))
             {
-                Set(k, "X", "30 + Len(Parent.DisplayName) * 6.3 + 3"); Set(k, "Y", "6"); Set(k, "Height", "22"); Set(k, "Size", NxFont);
+                Set(k, "X", Get(card, "DisplayName") is { Length: >= 2 } dn && dn[0] == '"' && dn[^1] == '"' ? (30 + TextWidth(dn[1..^1].Replace("\"\"", "\""), 10.5) + 3).ToString(CultureInfo.InvariantCulture) : "30 + Len(Parent.DisplayName) * 7 + 3"); Set(k, "Y", "6"); Set(k, "Height", "22"); Set(k, "Size", NxFont);
                 Set(k, "FontWeight", "FontWeight.Normal"); Set(k, "Color", "RGBA(50, 50, 50, 1)");
             }
             else if (k.Name.StartsWith("err_", StringComparison.Ordinal) || k.Name.StartsWith("help_", StringComparison.Ordinal))
@@ -42221,6 +42221,26 @@ public sealed partial class PowerAppsYaml
     {
         foreach (var y in ys) { if (y.Name == name) return y; if (Find(y.Children, name) is { } f) return f; }
         return null;
+    }
+
+    /// <summary>
+    /// A text's width in pixels at a font size (Power Apps' Open Sans), letter by letter: capitals and m/w wide, i/l/t and
+    /// punctuation narrow (fix179: an average for every letter put tooltips on capitals' text and cut checkboxes' text off).
+    /// </summary>
+    public static int TextWidth(string text, double size)
+    {
+        var em = size * 1.333;
+        double w = 0;
+        foreach (var ch in text ?? "")
+            w += ch switch
+            {
+                ' ' => 0.27, 'i' or 'l' or 'j' or 'I' or '.' or ',' or ':' or ';' or '\'' or '|' or '!' => 0.27,
+                'f' or 't' or 'r' or '(' or ')' or '[' or ']' or '-' or '/' => 0.36,
+                'm' or 'w' => 0.86, 'M' or 'W' => 0.92,
+                >= 'A' and <= 'Z' => 0.68, >= '0' and <= '9' => 0.58, '*' or '&' or '%' or '$' or '#' or '@' => 0.7,
+                _ => 0.56,
+            };
+        return (int)Math.Ceiling(w * em);
     }
 
     readonly Dictionary<string, (string? Before, string? After)> adorn = new(StringComparer.Ordinal);
@@ -43321,10 +43341,9 @@ public sealed partial class PowerAppsYaml
                 // Choices known: each its own checkbox, as wide as its text, flowed side by side and wrapping as Nintex lays
                 // them out (or one under another), in an auto-layout container (fix178: a gallery's equal columns spread them
                 // out, cut wrapped text off, and outlined the whole row when one was ticked).
-                var charW = Compact ? 6.4 : 7.6;
-                var boxH = Compact ? 26 : 32;
+                var boxH = Compact ? 28 : 34;
                 var gap = Compact ? 14 : 18;
-                var widths = c.Choices.Select(x => (int)Math.Ceiling(x.Length * charW) + 34).ToList();
+                var widths = c.Choices.Select(x => TextWidth(x, Compact ? 10.5 : 13) + (Compact ? 44 : 52)).ToList();   // the box, its gap and the text
                 var avail = 1300 / 12 * c.Span - 60;
                 var lines = 1;
                 if (c.Inline)
@@ -43342,6 +43361,8 @@ public sealed partial class PowerAppsYaml
                 {
                     ("Text", Str(x)), ("Default", $"{Str(x)} in {picked}"), ("Width", c.Inline ? widths[i].ToString(CultureInfo.InvariantCulture) : "Parent.Width"), ("FillPortions", "0"),
                     ("Height", boxH.ToString(CultureInfo.InvariantCulture)), ("Size", Compact ? NxFont : "13"), ("CheckboxSize", Compact ? "18" : "22"), ("PaddingLeft", "0"),
+                    // No outline round the box and its text when ticked (Nintex draws none; fix179).
+                    ("FocusedBorderThickness", "0"), ("BorderThickness", "0"),
                     ("DisplayMode", "Parent.DisplayMode"),
                 })).ToList();
                 var flow = new Y($"inp_{n}", Container, Variant: "AutoLayout", Props: new()
